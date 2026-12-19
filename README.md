@@ -64,10 +64,14 @@ seeded from the title, so a rebuild comes out the same; change it with `--seed`.
 
 | Folder | Mode | What's in it |
 | --- | --- | --- |
-| `MPCe Kits/` | presets | 16-pad MPCe kits that blend everything, one per song in the pack (loops at the same BPM and key). Rows 1–2 are drums. Row 3 is melodic one-shots, one per family, in the song's key when the pack has a match. Row 4 has two whole warped loops and two X/Y slice pads |
+| `MPCe Kits/` | presets | 16-pad MPCe kits, one per song in the pack (loops at the same BPM and key). **Rows 1–2:** drums and percussion, bass included. Each pad has two different drums on its bottom corners and the same two with an effect (verb, echo, crush, pitch, lo-fi, drive, swell) on its top corners. **Row 3:** one-shots and vocals, in the song's key when the pack has a match, dry on the bottom corners with effected or pitched copies on top. **Row 4:** melodies. The main loop puts clean, filtered, crushed and reversed versions on its four corners, all warped. Then a second loop and two X/Y slice pads. The preview is the main loop with a simple beat from the kit's kick, snare and hat |
 | `MPCe Instruments/` | presets | One bass, 808 or pad sound played up a minor or major scale across 16 pads (like Akai's Sub Bass and Textures) |
 | `MPCe Groups/` | groups | One kit per type holding *every* sound: All Drums, All One Shots, All Vocals, All Drum Loops, All Melodic Loops, All Vocal Loops. Up to 128 pads (banks A–H) per kit |
 | `One Shots/`, `Loops/` | always | Every sound, named for MPC's tag browser |
+
+Drum loops are also **chopped into single hits** (sorted into kick, snare, hat and perc by
+sound), so presets get many more drum sounds than the pack's one-shots alone. Turn this off
+with `--no-chop`. The chopped hits also get their own "All Drum Chops" group.
 
 Use `--mode presets` or `--mode groups` for just one half. `--add drum|melodic|loop` adds
 single-type 16-pad kits as well.

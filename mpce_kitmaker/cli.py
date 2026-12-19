@@ -102,7 +102,7 @@ def _options(args, title):
         version=args.version, description=getattr(args, "description", ""), genre=args.genre,
         max_kits=args.max_kits, max_voices=args.max_voices, max_instruments=args.max_instruments,
         instrument_sources=args.instruments, mode=args.mode, add=tuple(args.add or ()),
-        skip=tuple(args.skip or ()), fx=args.fx == "on",
+        skip=tuple(args.skip or ()), chop=not args.no_chop, fx=args.fx == "on",
         oneshots=not args.no_oneshots, previews=not args.no_previews, trim=not args.no_trim,
         cover=getattr(args, "cover", ""), seed=args.seed,
     )
@@ -295,6 +295,8 @@ def _kit_opts(p):
                    help="full = presets + groups (default); presets = 16-pad MPCe kits blending "
                         "drums, one-shots and loops, plus tuned instruments; groups = one kit per "
                         "sound type holding every sound of it (all drums, all loops, ...)")
+    p.add_argument("--no-chop", action="store_true",
+                   help="don't cut extra drum hits out of the pack's drum loops")
     p.add_argument("--add", action="append", choices=list(EXTRA_TYPES),
                    help="also build single-type 16-pad kits: drum, melodic or loop (repeatable)")
     p.add_argument("--skip", action="append", choices=KIT_TYPES,

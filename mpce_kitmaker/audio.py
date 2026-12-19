@@ -51,11 +51,39 @@ def duration_seconds(path):
         return None
 
 
-def decode(path, max_seconds=None):
-    """Decode any audio file to raw 44.1 kHz / 24-bit / stereo PCM bytes."""
-    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-i", str(path)]
+# Effects rendered onto copies of a sound for the upper quadrants of MPCe pads.
+# "keep_length" effects are safe on loops (the loop must keep its length to stay in time).
+FX = {
+    "Verb": ("apad=pad_dur=0.7,aecho=0.8:0.7:60|120|190:0.4|0.28|0.18", False),
+    "Echo": ("apad=pad_dur=0.8,aecho=0.9:0.8:230|460:0.38|0.18", False),
+    "Crush": ("acrusher=bits=6:mode=log:aa=1:samples=3", True),
+    "Down": ("asetrate=44100*0.7937,aresample=44100", False),
+    "Up": ("asetrate=44100*1.3348,aresample=44100", False),
+    "Lofi": ("highpass=f=280,lowpass=f=2600,volume=1.8", True),
+    "Drive": ("volume=9dB,asoftclip=type=tanh,volume=-4dB", True),
+    "Swell": ("apad=pad_dur=0.35,aecho=0.8:0.7:60|120:0.45|0.3,areverse", False),
+    "Reverse": ("areverse", True),
+    "Dark": ("lowpass=f=900,volume=1.5", True),
+    "Air": ("highpass=f=1800,volume=2.2", True),
+}
+DRUM_FX = ["Verb", "Echo", "Crush", "Down", "Up", "Lofi", "Drive", "Swell"]
+MELODIC_FX = ["Verb", "Echo", "Down", "Up", "Lofi", "Swell", "Dark", "Crush"]
+LOOP_FX = ["Lofi", "Crush", "Reverse", "Dark", "Air", "Drive"]
+
+
+def decode(path, max_seconds=None, start=None, af=None):
+    """Decode any audio file to raw 44.1 kHz / 24-bit / stereo PCM bytes.
+
+    start/max_seconds cut a region; af is an ffmpeg audio filter chain (e.g. an FX entry).
+    """
+    cmd = ["ffmpeg", "-v", "error", "-nostdin"]
+    if start:
+        cmd += ["-ss", f"{start:.4f}"]
+    cmd += ["-i", str(path)]
     if max_seconds:
         cmd += ["-t", str(max_seconds)]
+    if af:
+        cmd += ["-af", af]
     cmd += ["-map", "0:a:0", "-f", "s24le", "-acodec", "pcm_s24le",
             "-ar", str(RATE), "-ac", str(CHANNELS), "-"]
     proc = subprocess.run(cmd, capture_output=True)

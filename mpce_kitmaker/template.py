@@ -78,6 +78,8 @@ def fill_recipe(recipe, refs, extra_tune=0, tempo=None, warp=None, mute_group=No
         inst["tempo"] = float(tempo)
     if warp is not None:
         inst["warpEnable"] = bool(warp)
+        if warp:
+            inst["bpmLock"] = True
         if not warp and tempo is None:
             inst["bpmLock"] = False  # unknown tempo: play the loop as recorded
     if mute_group is not None:

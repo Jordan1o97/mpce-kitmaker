@@ -175,6 +175,8 @@ class Hit:
     key: tuple = None  # (note, is_minor)
     guessed: bool = False  # name said nothing; filed as perc
     name: str = ""  # display name: file name without the pack's shared prefix and filler words
+    region: tuple = None  # (start_sec, dur_sec) when the sound is cut from a longer file
+    fx: str = None  # effect rendered onto this copy (see audio.FX)
 
 
 @dataclass
@@ -235,6 +237,8 @@ def scan(pack_dir, max_seconds=6.0, include_unknown=True, max_melodic_seconds=20
         # name first, then folders nearest-first; drum names beat melodic names
         drum = _drum(name_words)
         mel = None if drum else melodic_role(name_words)
+        if drum and melodic_role(name_words) == "vocal" and drum not in ("vox",):
+            drum, mel = None, "vocal"  # "Vocal Riff Oh" is a vocal, not an open hat (OH)
         if not drum and not mel:
             for fw in folder_words:
                 drum = _drum(fw)

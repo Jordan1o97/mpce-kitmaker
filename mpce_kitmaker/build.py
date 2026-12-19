@@ -17,11 +17,11 @@ import subprocess
 import tempfile
 import wave
 from array import array
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from . import audio
+from . import audio, chop
 from .cover import convert_image, draw_cover, find_pack_image
 from .library import Library
 from .scan import CATEGORIES, MELODIC_LABELS, MELODIC_ORDER, NOTE_NAMES
@@ -82,6 +82,7 @@ class Options:
     add: tuple = ()      # extra kit types from EXTRA_TYPES
     skip: tuple = ()     # kit types to leave out
     max_loop_kits: int = 64
+    chop: bool = True    # cut extra drum hits out of the pack's drum loops
     loop_slices: int = 16
     fx: bool = True
     oneshots: bool = True
@@ -100,6 +101,7 @@ class PadPlan:
     hits: list = field(default_factory=list)  # Hit objects, one per recipe voice
     loop: object = None        # Hit for loop pads
     loop_slices: list = None   # slice indexes into the shared loop file (None = whole loop)
+    loop_variants: list = None  # whole-loop copies (dry/effected), one per X/Y corner voice
     extra_tune: int = 0
     mute_group: int = None
     mono: bool = None
@@ -114,6 +116,7 @@ class KitPlan:
     pads: dict = field(default_factory=dict)
     key: tuple = None
     bpm: float = None
+    main_loop: object = None
 
 
 @dataclass
@@ -339,19 +342,22 @@ def kit_types(opts):
 
 
 # ---- presets: 16-pad MPCe kits blending drums, one-shots and loops
+#
+# Bank A, pad 0 = A01 bottom-left. Every pad uses its four X/Y corners:
+#   rows 1-2  drums & percussion (bass counts as a drum): two different drums on the bottom
+#             corners, the same two with an effect on the top corners
+#   row 3     one-shots & vocals: the sound dry on the bottom, effected/pitched copies on top
+#   row 4     melodies: the song's main loop (dry + 3 effected versions, warped), a second
+#             loop, and two pads of X/Y-picked slices of the main loop
 
-# Bank A, pad 0 = A01 bottom-left. Rows 1-2 drums, row 3 melodic one-shots, row 4 loops.
-PRESET_DRUMS = [
-    ("kick", []), ("snare", ["clap", "rim"]), ("clap", ["snare", "rim"]),
-    ("hat_closed", ["hat_open", "shaker", "perc"]),
-    ("perc", ["tom", "shaker", "rim"]), ("hat_open", ["cymbal", "hat_closed", "shaker"]),
-    ("808", ["@bass", "kick"]), ("fx", ["vox", "perc", "cymbal"]),
+# (pad, sound types it rotates through from preset to preset, fallbacks)
+PRESET_DRUM_PADS = [
+    (0, ["kick"], ["808"]), (1, ["snare"], ["clap", "rim"]),
+    (2, ["hat_closed", "shaker"], ["hat_open", "perc"]), (3, ["@bass", "808"], ["kick"]),
+    (4, ["clap", "rim", "snare"], ["perc"]), (5, ["hat_open", "cymbal", "hat_closed"], ["shaker", "perc"]),
+    (6, ["perc", "shaker", "rim"], ["tom"]), (7, ["tom", "fx", "perc", "rim"], ["shaker", "snare"]),
 ]
-PRESET_DRUM_FILL = [("tom", ["perc", "rim"]), ("cymbal", ["hat_open", "fx"]), ("rim", ["perc", "snare"]),
-                    ("shaker", ["perc", "hat_closed"]), ("kick", []), ("snare", ["clap"]),
-                    ("perc", ["tom"]), ("vox", ["fx", "perc"])]
-MELODIC_ROW_ORDER = ["keys", "synth", "texture", "vocal", "guitar", "orchestral", "bell", "melodic",
-                     "bass"]
+MELODIC_ROW_ORDER = ["keys", "synth", "texture", "guitar", "orchestral", "bell", "melodic", "bass"]
 
 
 def _same_key(a, b):
@@ -359,63 +365,132 @@ def _same_key(a, b):
 
 
 def _song_themes(scan_result):
-    """Loop groups that belong together: melodic loops by (BPM, key), plus drum loops at that BPM."""
-    melodic, drums = {}, {}
+    """Melodic loops that belong together (same BPM and key), largest songs first."""
+    melodic = {}
     for h in scan_result.loops:
-        bpm = int(h.bpm) if h.bpm else 0
         if h.category in CATEGORIES or h.category == "loop":
-            drums.setdefault(bpm, []).append(h)
-        else:
-            melodic.setdefault((bpm, h.key), []).append(h)
-    themes = [{"bpm": b, "key": k, "melodic": hs, "drums": drums.get(b, [])}
-              for (b, k), hs in sorted(melodic.items(), key=lambda kv: (kv[0][0], str(kv[0][1])))]
-    used_bpms = {t["bpm"] for t in themes}
-    themes += [{"bpm": b, "key": None, "melodic": [], "drums": hs}
-               for b, hs in sorted(drums.items()) if b not in used_bpms]
+            continue
+        melodic.setdefault((int(h.bpm) if h.bpm else 0, h.key), []).append(h)
+    themes = [{"bpm": b, "key": k, "loops": sorted(hs, key=lambda h: (h.category == "vocal", h.name))}
+              for (b, k), hs in melodic.items()]
+    themes.sort(key=lambda t: (t["bpm"], str(t["key"])))
     return themes
 
 
+def _xy4_recipe(lib, rng, role, fallbacks=()):
+    """A recipe whose 4 layers are the 4 X/Y corners (pad X -> crossfade X, pad Y -> Y)."""
+    def is_xy4(r):
+        links = {(m.get("link.source"), m.get("link.target")) for m in r["instrument"].get("modLinks", [])}
+        return r["voices"] == 4 and (29, 153) in links and (30, 154) in links
+    for rl in (role,) + tuple(fallbacks):
+        pool = [r for r in lib.by_role.get(rl, []) if is_xy4(r)]
+        if pool:
+            return rng.choice(pool)
+    pool = [r for r in lib.by_role.get("generic", []) if r["source"] == "4 samples xy"]
+    return pool[0] if pool else None
+
+
+def _corners(recipe):
+    """Voice numbers of the (bottom-left, bottom-right, top-left, top-right) corners."""
+    inst = recipe["instrument"]
+    amount_y = next((m.get("link.amount", 1) for m in inst.get("modLinks", [])
+                     if m.get("link.source") == 30 and m.get("link.target") == 154), 1)
+    amount_x = next((m.get("link.amount", 1) for m in inst.get("modLinks", [])
+                     if m.get("link.source") == 29 and m.get("link.target") == 153), 1)
+    order = []
+    for layer, voice in sorted(recipe["slots"]):
+        if voice not in order:
+            order.append(voice)
+    order = (order + [0, 1, 2, 3])[:4]
+    bl, br, tl, tr = order  # layers 1-4 = BL, BR, TL, TR when both crossfades run forwards
+    if amount_x < 0:
+        bl, br, tl, tr = br, bl, tr, tl
+    if amount_y < 0:
+        bl, br, tl, tr = tl, tr, bl, br
+    return bl, br, tl, tr
+
+
+def _quad_hits(recipe, bottom_left, bottom_right, top_left, top_right):
+    """Hits in voice order so each lands on its corner."""
+    out = [None] * 4
+    for voice, h in zip(_corners(recipe), (bottom_left, bottom_right, top_left, top_right)):
+        out[voice] = h
+    return out
+
+
+def _with_fx(h, fx):
+    return replace(h, fx=fx, name=f"{h.name} {fx}")
+
+
 def plan_preset_kits(scan_result, lib, rng, opts, pack, genre):
-    pools = {c: list(v) for c, v in scan_result.hits.items() if v}
+    chops = getattr(scan_result, "chops", {})
+    pools = {}
+    for c in CATEGORIES:
+        hs = list(scan_result.hits.get(c, [])) + list(chops.get(c, []))
+        rng.shuffle(hs)
+        if hs:
+            pools[c] = hs
     mel = {r: list(v) for r, v in scan_result.melodic.items() if v}
+    for v in mel.values():
+        rng.shuffle(v)
     themes = _song_themes(scan_result)
     n_drums = sum(len(v) for v in pools.values())
     n_mel = sum(len(v) for v in mel.values())
     if not (n_drums or n_mel or themes):
         return []
-    n = max(1, len(themes), -(-n_drums // 12), -(-n_mel // 8))
-    n = min(n, max(opts.max_kits, min(len(themes), 64)))  # one preset per song, at least
-    cursor = {k: 0 for k in list(pools) + ["@" + r for r in mel]}
-    reused, kits, names = set(), [], set()
+    n = max(1, len(themes), -(-n_drums // 16), -(-n_mel // 8))
+    n = min(n, max(opts.max_kits, min(len(themes), 64)))
+    cursor, reused = {}, set()
+    kits, names = [], set()
 
-    def source(cat, fallbacks):
-        for c in [cat] + fallbacks:
-            if c.startswith("@") and mel.get(c[1:]):
-                return c
-            if pools.get(c):
-                return c
-        return None
+    def pool_for(cat):
+        if cat.startswith("@"):
+            return mel.get(cat[1:])
+        return pools.get(cat)
 
-    def take(src, count):
-        pool = mel[src[1:]] if src.startswith("@") else pools[src]
+    def draw(src, count):
+        pool = pool_for(src)
+        cursor.setdefault(src, 0)
         return _draw(pool, cursor, min(count, len(pool)), reused, src)
 
     def drum_pad(kit, pad, cat, fallbacks):
-        src = source(cat, fallbacks)
+        src = next((c for c in [cat] + fallbacks if pool_for(c)), None)
         if not src:
-            return False
+            return
         role = src[1:] if src.startswith("@") else src
-        recipe = lib.pick(rng, role, RECIPE_FALLBACKS.get(role, MELODIC_RECIPE_FALLBACKS),
-                          max_voices=4)
-        if recipe is None:
-            return False
-        hits = take(src, sounds_needed(recipe))
-        is_hat = role in ("hat_closed", "hat_open")
         label = CATEGORIES[role][0] if role in CATEGORIES else MELODIC_LABELS.get(role, role)
-        kit.pads[pad] = PadPlan(label, lib.colour(role), recipe, hits,
-                                mute_group=HAT_MUTE_GROUP if is_hat else None,
-                                mono=True if is_hat else None)
-        return True
+        is_hat = role in ("hat_closed", "hat_open")
+        extra = dict(mute_group=HAT_MUTE_GROUP if is_hat else None, mono=True if is_hat else None)
+        if role in ("bass", "808"):
+            # bass: one sound, tuned across the corners by Akai's own 808/bass pad designs
+            recipe = lib.pick(rng, "808" if role == "808" else "bass", ("808", "bass"), max_voices=1)
+            if recipe:
+                kit.pads[pad] = PadPlan(label, lib.colour(role), recipe, draw(src, 1))
+            return
+        recipe = _xy4_recipe(lib, rng, role, RECIPE_FALLBACKS.get(role, ()))
+        if recipe is None:
+            return
+        a, b = (draw(src, 2) + [None])[:2]
+        b = b or a
+        fx = rng.choice(audio.DRUM_FX)
+        fx2 = rng.choice([f for f in audio.DRUM_FX if f != fx]) if rng.random() < 0.4 else fx
+        kit.pads[pad] = PadPlan(label, lib.colour(role), recipe,
+                                _quad_hits(recipe, a, b, _with_fx(a, fx), _with_fx(b, fx2)), **extra)
+
+    def sound_pad(kit, pad, role, key):
+        pool = mel[role]
+        keyed = [h for h in pool if _same_key(h.key, key)] or pool
+        cursor.setdefault("@" + role, 0)
+        h = keyed[cursor["@" + role] % len(keyed)]
+        cursor["@" + role] += 1
+        recipe = _xy4_recipe(lib, rng, "vocal" if role == "vocal" else role, MELODIC_RECIPE_FALLBACKS)
+        if recipe is None:
+            return
+        fx_a, fx_b = rng.sample(audio.MELODIC_FX, 2)
+        alt = next((x for x in keyed if x is not h), None)
+        bottom_right = alt if (alt is not None and rng.random() < 0.5) else _with_fx(h, rng.choice(["Down", "Up", "Dark"]))
+        kit.pads[pad] = PadPlan(MELODIC_LABELS[role], lib.colour(role), recipe,
+                                _quad_hits(recipe, h, bottom_right, _with_fx(h, fx_a), _with_fx(h, fx_b)))
 
     for k in range(n):
         theme = themes[k % len(themes)] if themes else None
@@ -425,54 +500,57 @@ def plan_preset_kits(scan_result, lib, rng, opts, pack, genre):
         base = f"{pack} {k + 1:02d}" + (f" {tag}" if tag else "")
         kit = KitPlan("preset", prefixed(genre, "Kit", base), "MPCe Kits", "drum",
                       key=key, bpm=float(bpm) if bpm else None)
-        for pad, (cat, fb) in enumerate(PRESET_DRUMS):
-            drum_pad(kit, pad, cat, fb)
 
-        # row 3: one melodic sound per family, matching the theme's key when possible
-        fams = [r for r in MELODIC_ROW_ORDER if mel.get(r)]
-        rng.shuffle(fams)
-        fams.sort(key=lambda r: MELODIC_ROW_ORDER.index(r) if r != "bass" else 99)
-        for slot in range(4):
-            pad = 8 + slot
-            if not fams:
-                drum_pad(kit, pad, *PRESET_DRUM_FILL[slot])
-                continue
-            role = fams[slot % len(fams)]
-            pool = mel[role]
-            keyed = [h for h in pool if _same_key(h.key, key)]
-            recipe = lib.pick(rng, role, MELODIC_RECIPE_FALLBACKS, max_voices=4,
-                              kit_types=("drum", "chords"), generic_chance=0.1)
-            if recipe is None:
-                continue
-            want = min(recipe["voices"], 4)
-            if keyed:
-                start = cursor["@" + role]
-                hits = [keyed[(start + i) % len(keyed)] for i in range(min(want, len(keyed)))]
-                cursor["@" + role] += len(hits)
+        for pad, rotation, fallbacks in PRESET_DRUM_PADS:          # rows 1-2
+            options = [c for c in rotation if pool_for(c)]
+            if options:
+                cat = options[k % len(options)]
+                drum_pad(kit, pad, cat, [c for c in options if c != cat] + fallbacks)
             else:
-                hits = take("@" + role, want)
-            kit.pads[pad] = PadPlan(MELODIC_LABELS[role], lib.colour(role), recipe, hits)
+                drum_pad(kit, pad, rotation[0], fallbacks)
 
-        # row 4: the theme's loops - two whole loops, then two X/Y slice pads of the first
-        loops = (theme["melodic"] + theme["drums"]) if theme else []
+        # row 3: one-shots and vocals, in the song's key when possible
+        fams = [r for r in MELODIC_ROW_ORDER if mel.get(r) and r != "bass"]
+        rng.shuffle(fams)
+        row3 = []
+        if mel.get("vocal"):
+            row3 = fams[:2] + ["vocal"] * (4 - len(fams[:2]))
+            if len(row3) > 2 and len(fams) > 2:
+                row3[2] = fams[2]
+        else:
+            row3 = (fams * 4)[:4]
+        for slot, role in enumerate(row3[:4]):
+            sound_pad(kit, 8 + slot, role, key)
+        if not row3 and pool_for("fx"):
+            drum_pad(kit, 8, "fx", ["perc"])
+
+        # row 4: melodies
+        loops = theme["loops"] if theme else []
         if loops and lib.by_role.get("loop"):
-            first = theme["melodic"][(k // max(1, len(themes))) % len(theme["melodic"])] \
-                if theme["melodic"] else loops[0]
-            second = (theme["drums"] or [h for h in loops if h is not first] or [first])[
-                (k // max(1, len(themes))) % len(theme["drums"] or [h for h in loops if h is not first] or [first])]
-            for pad, h in ((12, first), (13, second)):
-                r = lib.pick(rng, "loop", (), generic_chance=0)
-                role = "loop" if h.category in CATEGORIES or h.category == "loop" else h.category
-                kit.pads[pad] = PadPlan(f"Loop {clean_name(h.name, 20)}", lib.colour("loop"), r, loop=h)
+            turn = k // max(1, len(themes))
+            main = loops[turn % len(loops)]
+            second = loops[(turn + 1) % len(loops)] if len(loops) > 1 else None
+            quad = _xy4_recipe(lib, rng, "generic")
+            if quad:
+                fx = rng.sample(audio.LOOP_FX, 3)
+                kit.pads[12] = PadPlan(f"Main {clean_name(main.name, 18)}", lib.colour("loop"), quad,
+                                       loop=main, loop_variants=_quad_hits(
+                                           quad, main, _with_fx(main, fx[0]), _with_fx(main, fx[1]),
+                                           _with_fx(main, fx[2])))
+            if second is not None:
+                kit.pads[13] = PadPlan(f"Loop {clean_name(second.name, 18)}", lib.colour("loop"),
+                                       lib.pick(rng, "loop", (), generic_chance=0), loop=second)
             per = opts.loop_slices // 4
-            for pad, startslice in ((14, 0), (15, per * 2)):
+            for pad, first_slice in ((14, 0), (15, per * 2)):
                 r = lib.pick(rng, "loopslice", ("keys",), max_voices=per, generic_chance=0)
                 if r is not None:
-                    kit.pads[pad] = PadPlan(f"Slices {clean_name(first.name, 16)}", lib.colour("loopslice"), r,
-                                            loop=first, loop_slices=list(range(startslice, startslice + per)))
+                    kit.pads[pad] = PadPlan(f"Slices {clean_name(main.name, 16)}", lib.colour("loopslice"),
+                                            r, loop=main, loop_slices=list(range(first_slice, first_slice + per)))
+            kit.main_loop = main
         else:
-            for slot in range(4):
-                drum_pad(kit, 12 + slot, *PRESET_DRUM_FILL[4 + slot])
+            for slot, (cat, fb) in enumerate([("fx", ["perc"]), ("cymbal", ["hat_open"]),
+                                              ("rim", ["perc"]), ("shaker", ["perc"])]):
+                drum_pad(kit, 12 + slot, cat, fb)
         if kit.pads:
             while kit.name in names:
                 kit.name += " B"
@@ -495,7 +573,8 @@ def plan_group_kits(scan_result, lib, rng, opts, pack, genre, per_kit=128):
             drum_loops.append(h)
         else:
             mel_loops.append(h)
-    groups = [("Drums", drum_hits, False), ("One Shots", oneshots, False), ("Vocals", vocals, False),
+    chops = [h for c in CATEGORIES for h in getattr(scan_result, "chops", {}).get(c, [])]
+    groups = [("Drums", drum_hits, False), ("Drum Chops", chops, False), ("One Shots", oneshots, False), ("Vocals", vocals, False),
               ("Drum Loops", drum_loops, True), ("Melodic Loops", mel_loops, True),
               ("Vocal Loops", vocal_loops, True)]
     kits = []
@@ -533,9 +612,17 @@ class _Decoder:
 
     def get(self, hit, trim=None):
         trim = self.trim if trim is None else trim
-        key = (str(hit.path), trim)
+        key = (str(hit.path), trim, hit.region, hit.fx)
         if key not in self.cache:
-            pcm = audio.decode(hit.path)
+            filters = []
+            start = dur = None
+            if hit.region:
+                start, dur = hit.region
+                filters.append(f"afade=t=out:st={max(0.0, dur - 0.012):.4f}:d=0.012")
+            if hit.fx:
+                filters.append(audio.FX[hit.fx][0])
+            pcm = audio.decode(hit.path, max_seconds=dur, start=start,
+                               af=",".join(filters) if filters else None)
             if trim:
                 pcm = audio.trim_silence(pcm)
             if audio.frames_of(pcm) < 32:
@@ -562,14 +649,15 @@ def write_kit(kit, lib, rng, decoder, kits_dir, opts, log):
     loop_files = {}
 
     def loop_file(hit):
-        if str(hit.path) not in loop_files:
+        lk = (str(hit.path), hit.fx)
+        if lk not in loop_files:
             pcm = decoder.get(hit, trim=False)
             name = _sample_name("", clean_name(hit.name or hit.path.stem, 50), used)
             frames = audio.write_loop_wav(data_dir / f"{name}.wav", pcm, opts.loop_slices,
                                           tempo=hit.bpm, key=_atem_key(hit.key))
-            loop_files[str(hit.path)] = (name, frames, pcm)
+            loop_files[lk] = (name, frames, pcm)
             samples.append((name, hit.bpm, key_text(hit.key)))
-        return loop_files[str(hit.path)]
+        return loop_files[lk]
 
     shared = {}  # melodic kits: every sound once, in one sliced file, like Akai's chord kits
     if kit.kind == "melodic":
@@ -598,6 +686,17 @@ def write_kit(kit, lib, rng, decoder, kits_dir, opts, log):
                 colours[pad] = plan.colour
                 first[pad] = shared_pcm[str(plan.hits[0].path)]
                 continue
+            if plan.loop_variants:
+                # whole loop on every corner, each corner a different version, warped to tempo
+                variants = [v or plan.loop for v in plan.loop_variants]
+                files = [loop_file(v) for v in variants]
+                refs = [SampleRef(nm, fr, 129, opts.loop_slices) for nm, fr, _ in files]
+                inst = fill_recipe(plan.recipe, refs, tempo=plan.loop.bpm, warp=bool(plan.loop.bpm))
+                inst["triggerMode"] = 2  # plays while held, like Akai's loop pads
+                pads[pad] = inst
+                colours[pad] = plan.colour
+                first[pad] = files[0][2]
+                continue
             if plan.loop is not None:
                 name, frames, pcm = loop_file(plan.loop)
                 if plan.loop_slices is None:
@@ -613,11 +712,15 @@ def write_kit(kit, lib, rng, decoder, kits_dir, opts, log):
                 inst = fill_recipe(plan.recipe, refs, tempo=tempo, warp=warp)
             else:
                 pcms = []
+                hits = [h for h in plan.hits if h is not None]
+                plan.hits = [h if h is not None else hits[0] for h in plan.hits]
                 for h in plan.hits:
                     try:
                         pcms.append(decoder.get(h, trim=None if h.kind == "drum" else False))
                     except audio.AudioError as e:
-                        log(f"    skipping {h.rel}: {e}")
+                        log(f"    {h.rel} ({h.fx or 'dry'}): {e}")
+                        if pcms:
+                            pcms.append(pcms[0])  # keep every voice on its corner
                 if not pcms:
                     continue
                 if kit.kind == "instrument" and pad > 0:
@@ -637,7 +740,8 @@ def write_kit(kit, lib, rng, decoder, kits_dir, opts, log):
                 # one-shots never warp, whatever the recipe's source pad did
                 inst = fill_recipe(plan.recipe, refs, extra_tune=plan.extra_tune, warp=False,
                                    mute_group=plan.mute_group, mono=plan.mono)
-                first[pad] = pcms[0]
+                dry = next((i for i, h in enumerate(plan.hits) if not h.fx and i < len(pcms)), 0)
+                first[pad] = pcms[dry]
             pads[pad] = inst
             colours[pad] = plan.colour
         except audio.AudioError as e:
@@ -683,6 +787,50 @@ def _groove(pads, steps_per_bar=16, bars=2):
     add(11 + steps_per_bar, 9, 0.6)
     add(0, 12, 0.5)
     return ev
+
+
+def _encode_mp3(dest_mp3, samples16):
+    with tempfile.TemporaryDirectory() as td:
+        wav_path = Path(td) / "p.wav"
+        with wave.open(str(wav_path), "wb") as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(audio.RATE)
+            w.writeframes(samples16.tobytes())
+        proc = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(wav_path),
+                               "-af", "areverse,afade=t=in:d=0.25,areverse",  # short fade at the end
+                               "-codec:a", "libmp3lame", "-b:a", "160k", str(dest_mp3)],
+                              capture_output=True)
+    return proc.returncode == 0
+
+
+def render_preset_preview(dest_mp3, pad_pcm, bpm, max_seconds=12.0):
+    """The preset's main loop (pad A13) with a simple beat from its kick, snare and hat pads."""
+    loop = audio.s24_to_s16(pad_pcm[12])
+    bar = 60.0 / bpm * 4
+    bars = max(1, min(int(max_seconds // bar) or 1, int((len(loop) / 2 / audio.RATE) // bar) or 1))
+    total = int(bars * bar * audio.RATE) * 2
+    mix = array("i", bytes(4 * total))
+    g = 563  # loop at ~0.55
+    for i in range(min(total, len(loop))):
+        mix[i] = (loop[i] * g) >> 10
+    step = bar / 16
+    hits = {p: audio.s24_to_s16(pad_pcm[p][:int(0.6 * audio.RATE) * audio.FRAME_BYTES])
+            for p in (0, 1, 2) if p in pad_pcm}
+    pattern = [(0, 0, 0.8), (7, 0, 0.55), (10, 0, 0.7), (4, 1, 0.65), (12, 1, 0.65)] + \
+              [(s, 2, 0.32 if s % 4 else 0.4) for s in range(0, 16, 2)]
+    for b in range(bars):
+        for s16, pad, gain in pattern:
+            src = hits.get(pad)
+            if src is None:
+                continue
+            start = int((b * bar + s16 * step) * audio.RATE) * 2
+            gi = int(gain * 1024)
+            end = min(total, start + len(src))
+            for i in range(start, end):
+                mix[i] += (src[i - start] * gi) >> 10
+    out = array("h", (max(-32768, min(32767, v)) for v in mix))
+    return _encode_mp3(dest_mp3, out)
 
 
 def render_preview(dest_mp3, pad_pcm, kind, bpm):
@@ -764,6 +912,8 @@ def plan(scan_result, lib, opts):
     rng = random.Random(opts.seed if opts.seed is not None else (opts.identifier or opts.title))
     kits, reused = [], set()
     types = kit_types(opts)
+    if opts.chop and not hasattr(scan_result, "chops") and ({"preset", "group"} & set(types)):
+        scan_result.chops = chop.chop_drum_loops(scan_result.loops)
     if "preset" in types:
         kits += plan_preset_kits(scan_result, lib, rng, opts, pack, genre)
     if "group" in types:
@@ -819,7 +969,10 @@ def build(pack_dir, scan_result, lib: Library, out_dir, opts: Options, force=Fal
             if opts.previews:
                 prev = kits_dir / "[Previews]"
                 prev.mkdir(exist_ok=True)
-                render_preview(prev / f"{kit.name}.xtd.mp3", first, kit.kind,
+                if kit.kind == "preset" and 12 in first and kit.bpm:
+                    render_preset_preview(prev / f"{kit.name}.xtd.mp3", first, kit.bpm)
+                else:
+                    render_preview(prev / f"{kit.name}.xtd.mp3", first, kit.kind,
                                kit.bpm or opts.preview_bpm)
             report.kits.append((kit.folder, kit.name, kit.kind, len(kit.pads)))
             report.counts[kit.kind] = report.counts.get(kit.kind, 0) + 1
