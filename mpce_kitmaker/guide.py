@@ -31,7 +31,8 @@ STEPS = [
      "done_when": "You have read every issue and chosen options. Nothing is written."},
     {"step": 4, "name": "fix or choose options",
      "run": "(no command) apply RULES to the scan's issues",
-     "goal": "Decide title, manufacturer, genre, --skip, --instruments, --strict-names. "
+     "goal": "Decide title, manufacturer, genre, --mode, --skip, --instruments, --strict-names, "
+             "--cover (ask the user for pack art if the pack has none). "
              "Never rename or move files in the user's pack without asking.",
      "done_when": "A build command is chosen. Rescan if options affect sorting."},
     {"step": 5, "name": "build",
@@ -66,8 +67,17 @@ RULES = [
      "then": "tuned instrument kits assume C (minor ladder). Fine to proceed; mention it."},
     {"if": "pack has many melodic sounds outside bass/pads and the user wants playable "
            "instruments", "then": "add --instruments all."},
+    {"if": "choosing what to build",
+     "then": "default --mode full = presets (16-pad MPCe kits blending drums, one-shots and "
+             "loops, one per song/BPM+key, plus tuned instruments) AND groups (one kit per type "
+             "holding every sound: all drums, one-shots, vocals, drum/melodic/vocal loops). "
+             "--mode presets or --mode groups for just one half."},
     {"if": "the user only wants some kit types",
-     "then": "--skip drum|melodic|instrument|loop (repeatable)."},
+     "then": "--skip preset|instrument|group (repeatable); --add drum|melodic|loop adds "
+             "single-type 16-pad kits."},
+    {"if": "the pack has no cover art (build reports cover: generated)",
+     "then": "ask the user for an image; save it outside the pack (e.g. ~/Music/MPC/covers/) "
+             "and pass --cover <file>."},
     {"if": "the user wants different random pad designs", "then": "--seed <anything>."},
     {"if": "genre in kit names is wrong or missing", "then": "--genre <Genre>."},
     {"if": "rebuilding an existing expansion", "then": "add --force; keep the same --identifier "

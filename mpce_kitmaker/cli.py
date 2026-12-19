@@ -11,12 +11,12 @@ import sys
 from pathlib import Path
 
 from . import __version__, audio, guide, library
-from .build import BuildError, Options, build, install, package_xpn, plan
+from .build import EXTRA_TYPES, MODES, BuildError, Options, build, install, package_xpn, plan
 from .scan import CATEGORIES, MELODIC_LABELS, scan
 from .template import TemplateError
 
 DEFAULT_OUT = Path.home() / "Music" / "MPC" / "Expansions"
-KIT_TYPES = ("drum", "melodic", "instrument", "loop")
+KIT_TYPES = ("preset", "instrument", "group", "drum", "melodic", "loop")
 
 
 def _scan(pack, args, quiet=False):
@@ -97,12 +97,12 @@ def _print_issues(issues):
 
 
 def _options(args, title):
-    types = tuple(t for t in KIT_TYPES if t not in (args.skip or []))
     return Options(
         title=title, manufacturer=args.manufacturer, identifier=getattr(args, "identifier", ""),
         version=args.version, description=getattr(args, "description", ""), genre=args.genre,
         max_kits=args.max_kits, max_voices=args.max_voices, max_instruments=args.max_instruments,
-        instrument_sources=args.instruments, kit_types=types, fx=args.fx == "on",
+        instrument_sources=args.instruments, mode=args.mode, add=tuple(args.add or ()),
+        skip=tuple(args.skip or ()), fx=args.fx == "on",
         oneshots=not args.no_oneshots, previews=not args.no_previews, trim=not args.no_trim,
         cover=getattr(args, "cover", ""), seed=args.seed,
     )
@@ -291,6 +291,12 @@ def _kit_opts(p):
     p.add_argument("--instruments", choices=["auto", "all", "none"], default="auto",
                    help="which melodic sounds get a tuned 16-pad instrument kit: auto = bass/808 and "
                         "pads/textures, all = every melodic one-shot (default auto)")
+    p.add_argument("--mode", choices=list(MODES), default="full",
+                   help="full = presets + groups (default); presets = 16-pad MPCe kits blending "
+                        "drums, one-shots and loops, plus tuned instruments; groups = one kit per "
+                        "sound type holding every sound of it (all drums, all loops, ...)")
+    p.add_argument("--add", action="append", choices=list(EXTRA_TYPES),
+                   help="also build single-type 16-pad kits: drum, melodic or loop (repeatable)")
     p.add_argument("--skip", action="append", choices=KIT_TYPES,
                    help="don't build this kit type (repeatable)")
     p.add_argument("--fx", choices=["off", "on"], default="on",

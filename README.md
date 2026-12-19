@@ -60,18 +60,39 @@ A recipe says how many sounds it needs: 1 for an 808 tuned four ways, 4 for an X
 four hats, 8 for a round-robin kit. The pack's sounds are poured into its layers. Choices are
 seeded from the title, so a rebuild comes out the same; change it with `--seed`.
 
-| Folder | What's in it | Modelled on |
+`--mode` picks what gets built. The default, **`full`**, builds presets and groups:
+
+| Folder | Mode | What's in it |
 | --- | --- | --- |
-| `MPCe Drum Kits/` | 16 drum pads, layout below | Akai Genre Kits, third-party MPCe kits |
-| `MPCe Melodic Kits/` | Melodic one-shots by family, up to 4 per pad blended by X/Y, all in one sliced WAV | Akai Chords |
-| `MPCe Instruments/` | One bass, 808 or pad sound played up a minor or major scale across 16 pads, with that set's X/Y tone shaping | Akai Sub Bass, Exploratory Textures |
-| `MPCe Loop Kits/` | Up to 4 loops: whole warped loops on A01–A04; loops 1–3 chopped into 16 slices, 4 per pad, picked by X/Y | Akai Genre Kits loop pads |
-| `One Shots/`, `Loops/` | Every sound, named for MPC's tag browser | |
+| `MPCe Kits/` | presets | 16-pad MPCe kits that blend everything, one per song in the pack (loops at the same BPM and key). Rows 1–2 are drums. Row 3 is melodic one-shots, one per family, in the song's key when the pack has a match. Row 4 has two whole warped loops and two X/Y slice pads |
+| `MPCe Instruments/` | presets | One bass, 808 or pad sound played up a minor or major scale across 16 pads (like Akai's Sub Bass and Textures) |
+| `MPCe Groups/` | groups | One kit per type holding *every* sound: All Drums, All One Shots, All Vocals, All Drum Loops, All Melodic Loops, All Vocal Loops. Up to 128 pads (banks A–H) per kit |
+| `One Shots/`, `Loops/` | always | Every sound, named for MPC's tag browser |
+
+Use `--mode presets` or `--mode groups` for just one half. `--add drum|melodic|loop` adds
+single-type 16-pad kits as well.
+
+**Pad colours** follow Akai's colour code, learned from your MPCe kits:
+
+| Sound | Colour |
+| --- | --- |
+| Kicks | Red |
+| Snares and claps | Yellow |
+| Hats and cymbals | Orange |
+| Perc | Light blue |
+| Toms, rims and 808s | Teal |
+| Keys | Cyan |
+| Synth | Yellow-green |
+| Pads | Pink |
+| Vocals | Blue |
+| FX | Magenta |
+| Bass | Green |
+| Loops | Purple |
 
 Kit names follow Akai's pattern, `<Genre>-Kit-MPCe-<Pack> 01`. The genre is guessed from the
 title (Trap, Lofi, House, …) or set with `--genre`.
 
-### Drum pad layout (bank A)
+### Drum pad layout for `--add drum` kits (bank A)
 
 | | 1 | 2 | 3 | 4 |
 | --- | --- | --- | --- | --- |
@@ -135,7 +156,10 @@ Useful options (for `build` and `build-all`):
 | --- | --- | --- |
 | `--seed X` | title | Different random recipe choices |
 | `--genre G` | guessed | Kit name prefix, e.g. `Trap` |
-| `--skip TYPE` | | Leave out `drum`, `melodic`, `instrument` or `loop` kits (repeatable) |
+| `--mode M` | `full` | `full`, `presets` or `groups` |
+| `--skip TYPE` | | Leave out `preset`, `instrument` or `group` kits (repeatable) |
+| `--add TYPE` | | Also build single-type `drum`, `melodic` or `loop` 16-pad kits |
+| `--cover FILE` | pack art | Cover image. If the pack has none, a badge is generated |
 | `--instruments all` | `auto` | Make tuned 16-pad kits from every melodic sound, not just bass, 808 and pads |
 | `--max-kits N` | 24 | Cap per kit type |
 | `--fx off` | on | Bypass the program insert effects inherited from the learned kit |

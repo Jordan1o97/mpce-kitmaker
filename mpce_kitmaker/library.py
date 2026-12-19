@@ -38,6 +38,17 @@ EMPTY_TEMPLATES = {
 }
 
 KIT_TYPES = ("drum", "chords", "texture", "sub")
+
+# Akai's pad colours by sound type, as used across the MPCe Expressive Kits. `learn` replaces
+# these with the most common colour per role in the kits it reads.
+DEFAULT_COLOURS = {
+    "kick": 0xFF0000, "snare": 0xE6FF00, "clap": 0xE6FF00, "rim": 0x229ED0,
+    "hat_closed": 0xFF4400, "hat_open": 0xFF4400, "cymbal": 0xFF4400, "perc": 0x00AAFF,
+    "shaker": 0x00AAFF, "tom": 0x229ED0, "808": 0x229ED0, "fx": 0xFF00FF, "vox": 0x0022FF,
+    "vocal": 0x0022FF, "bass": 0x11FF00, "keys": 0x00F7FF, "synth": 0xECEC24,
+    "texture": 0x5200FF, "guitar": 0xA000FF, "orchestral": 0xFF0077, "bell": 0xA000FF,
+    "melodic": 0xA000FF, "loop": 0xA000FF, "loopslice": 0xB200FF, "generic": 0x00AAFF,
+}
 POSITION_SOURCES = (29, 30, 31, 41, 42, 43)  # pad X, Y, centre distance + other MPCe surface sources
 
 
@@ -176,6 +187,7 @@ def learn(sources, log=print):
                          if not any(part.startswith(".") for part in p.parts))
     files = sorted(set(files))
     recipes, skeletons, seen, done_names = {}, [], {}, set()
+    colour_votes = {}
     for f in files:
         try:
             header, obj = load_xtd(f)
@@ -210,7 +222,13 @@ def learn(sources, log=print):
             continue
         done_names.add(name)
         count = 0
+        pad_colours = prog.get("programPads", {}).get("pads", {})
         for i, inst in used:
+            c = pad_colours.get(f"value{i}")
+            if isinstance(c, int) and c not in (0, 0x202020):
+                role = recipe_role(_layers_with_samples(inst)[0]["sampleName"])
+                votes = colour_votes.setdefault(role, {})
+                votes[c] = votes.get(c, 0) + 1
             r = recipe_from_pad(inst, f"{name} pad {i + 1}", kit_type)
             # The position in a kit matters for tuned instrument kits (sub/texture ladders).
             r["pad"] = i
@@ -225,8 +243,12 @@ def learn(sources, log=print):
         log(f"  {name}: {len(used)} pads, {count} new recipes ({kit_type})")
     if not recipes:
         raise LibraryError("no MPCe pads found - point learn at MPCe expansions you own")
-    return {"version": 1, "recipes": list(recipes.values()), "skeletons": skeletons,
-            "sources": [str(s) for s in sources]}
+    colours = dict(DEFAULT_COLOURS)
+    for role, votes in colour_votes.items():
+        if sum(votes.values()) >= 2:
+            colours[role] = max(votes, key=votes.get)
+    return {"version": 2, "recipes": list(recipes.values()), "skeletons": skeletons,
+            "colours": colours, "sources": [str(s) for s in sources]}
 
 
 def save(lib, path=DEFAULT_LIBRARY):
@@ -248,9 +270,13 @@ class Library:
         self.path = path
         self.recipes = data["recipes"]
         self.skeletons = data["skeletons"]
+        self.colours = dict(DEFAULT_COLOURS, **data.get("colours", {}))
         self.by_role = {}
         for r in self.recipes:
             self.by_role.setdefault(r["role"], []).append(r)
+
+    def colour(self, role):
+        return self.colours.get(role, DEFAULT_COLOURS.get(role, 0x00AAFF))
 
     def stats(self):
         return {role: (len(rs), sum(r["weight"] for r in rs)) for role, rs in sorted(self.by_role.items())}

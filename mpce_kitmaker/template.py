@@ -129,7 +129,10 @@ def build_track(skeleton, kit_name, pads, samples, colours=None, fx_enabled=True
         instruments[p] = inst
     prog["drum"]["instruments"] = instruments
 
-    pad_colours = prog.get("programPads", {}).get("pads", {})
+    prog_pads = prog.get("programPads", {})
+    if isinstance(prog_pads.get("PadsFollowTrackColour"), dict):
+        prog_pads["PadsFollowTrackColour"]["value0"] = False  # show our per-pad colours
+    pad_colours = prog_pads.get("pads", {})
     for i in range(n):
         if f"value{i}" in pad_colours:
             pad_colours[f"value{i}"] = (colours or {}).get(i, 0x202020)

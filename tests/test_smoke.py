@@ -117,8 +117,11 @@ class BuildTest(unittest.TestCase):
             opts = Options(title="Smoke Test", manufacturer="Test", previews=False)
             kits, _, _ = plan(result, self.lib, opts)
             kinds = {k.kind for k in kits}
-            self.assertIn("drum", kinds)
-            self.assertIn("melodic", kinds)
+            self.assertEqual(kinds, {"preset", "group", "instrument"})  # default mode: full
+            groups = {k.name.split("All ", 1)[1] for k in kits if k.kind == "group"}
+            self.assertTrue({"Drums", "One Shots", "Drum Loops"} <= groups, groups)
+            presets_only, _, _ = plan(result, self.lib, Options(title="Smoke Test", mode="presets"))
+            self.assertNotIn("group", {k.kind for k in presets_only})
 
             report = build(pack, result, self.lib, Path(td) / "out", opts, log=lambda *_: None)
             folder = report.folder
@@ -143,10 +146,13 @@ class BuildTest(unittest.TestCase):
                             self.assertTrue((xtd.parent / f"{xtd.stem}_[TrackData]" /
                                              layer["sampleFile"]).is_file())
 
-            _, obj = load_xtd(folder / "MPCe Drum Kits" / "Kit-MPCe-Smoke Test 01.xtd")
+            _, obj = load_xtd(sorted((folder / "MPCe Kits").glob("*.xtd"))[0])
             kick = obj["data"]["program"]["drum"]["instruments"][0]
             self.assertTrue(any(m.get("link.source") in (29, 30, 31, 41, 42, 43) for m in kick["modLinks"])
                             or kick.get("articulationUseXY"))
+            prog = obj["data"]["program"]
+            self.assertEqual(prog["programPads"]["pads"]["value0"], self.lib.colour("kick"))
+            self.assertFalse(kick["warpEnable"])
             self.assertTrue((folder / "One Shots" / "Kick").is_dir())
             self.assertTrue((folder / "Loops").is_dir())
 

@@ -17,7 +17,9 @@ its steps in order:
    `library.stale` is true, go to step 2.
 2. `learn --json`: (re)build the pad-recipe library from the MPCe kits the user owns.
 3. `scan <pack> --json`: read `issues` (each has `detail` + `suggest`) and `plan`.
-4. Choose options from the guide's `rules`.
+4. Choose options from the guide's `rules`. The default `--mode full` builds blended
+   16-pad presets plus all-of-a-type groups. If the pack has no art, ask the user for an
+   image and pass `--cover`. Keep that image outside the pack folder.
 5. `build <pack> -t "<Title>" -m "<Manufacturer>" --json`, or `build-all <folder> --json`.
    Success means `ok` is true and `validation.errors` is empty.
 6. Install to a drive (`--install-to /Volumes/<DRIVE>`) only when the user asks and names the

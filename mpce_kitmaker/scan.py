@@ -58,6 +58,8 @@ HAT_WORDS = {"hat", "hats", "hh", "hihat", "hihats"}
 
 # Melodic one-shot families, checked in this order.
 MELODIC_ROLES = {
+    "vocal": {"vocal", "vocals", "vox", "voice", "adlib", "adlibs", "chop", "chops", "acapella",
+              "acappella", "hook"},
     "texture": {"pad", "pads", "texture", "textures", "ambient", "drone", "drones", "atmos",
                 "atmosphere", "atmospheres", "soundscape"},
     "bass": {"bass", "sub", "subs", "subbass", "reese", "bassline"},
@@ -70,10 +72,10 @@ MELODIC_ROLES = {
              "celesta", "music box"},
     "synth": {"synth", "synths", "pluck", "plucks", "lead", "leads", "arp", "saw", "square",
               "poly", "brass synth"},
-    "melodic": {"melodic", "melody", "melodies", "oneshot", "oneshots", "note", "notes", "hook"},
+    "melodic": {"melodic", "melody", "melodies", "oneshot", "oneshots", "note", "notes"},
 }
-MELODIC_ORDER = ["texture", "bass", "keys", "guitar", "orchestral", "bell", "synth", "melodic"]
-MELODIC_LABELS = {"texture": "Pads", "bass": "Bass", "keys": "Keys", "guitar": "Guitar",
+MELODIC_ORDER = ["vocal", "texture", "bass", "keys", "guitar", "orchestral", "bell", "synth", "melodic"]
+MELODIC_LABELS = {"vocal": "Vocals", "texture": "Pads", "bass": "Bass", "keys": "Keys", "guitar": "Guitar",
                   "orchestral": "Orchestral", "bell": "Bells", "synth": "Synth",
                   "melodic": "Melodic"}
 
@@ -172,6 +174,7 @@ class Hit:
     bpm: float = None
     key: tuple = None  # (note, is_minor)
     guessed: bool = False  # name said nothing; filed as perc
+    name: str = ""  # display name: file name without the pack's shared prefix and filler words
 
 
 @dataclass
@@ -239,6 +242,11 @@ def scan(pack_dir, max_seconds=6.0, include_unknown=True, max_melodic_seconds=20
                 if drum or mel:
                     break
 
+        # a vocal with a key, or in a melodic folder, is a playable vocal chop - not a drum hit
+        melodic_folder = bool(folder_flat & {"melodic", "melody", "melodies", "vocal", "vocals"})
+        if drum == "vox" and (detect_key(p.stem) or melodic_folder or is_loop):
+            drum, mel = None, "vocal"
+
         secs = duration_seconds(p)
         if secs is None:
             result.skipped.append((rel, "unreadable audio"))
@@ -277,4 +285,37 @@ def scan(pack_dir, max_seconds=6.0, include_unknown=True, max_melodic_seconds=20
                 result.skipped.append((rel, f"too long for a one-shot ({secs:.1f}s)"))
                 continue
         result.hits[drum].append(Hit(p, rel, drum, secs, "drum", bpm, key, guessed))
+    _display_names(result)
     return result
+
+
+FILLER = {"one", "shot", "oneshot", "oneshots", "loop", "loops", "sample", "wav"}
+
+
+def _split(stem):
+    return [t for t in re.split(r"[\s_\-]+", stem) if t]
+
+
+def _display_names(result):
+    """Short names: drop the vendor prefix most files share (e.g. 'KMRBI_TSL_'), filler words
+    ('one shot', 'loop') and a leading BPM number."""
+    hits = [h for hs in result.hits.values() for h in hs] + \
+           [h for hs in result.melodic.values() for h in hs] + result.loops
+    if not hits:
+        return
+    toks = [_split(h.path.stem) for h in hits]
+    prefix = 0
+    while True:
+        heads = [t[prefix].lower() for t in toks if len(t) > prefix + 1]
+        if len(heads) < 0.8 * len(toks) or not heads:
+            break
+        top = max(set(heads), key=heads.count)
+        if heads.count(top) < 0.8 * len(toks) or top.isdigit():
+            break
+        prefix += 1
+    for h, t in zip(hits, toks):
+        t = t[prefix:] if len(t) > prefix else t
+        if t and t[0].isdigit() and h.bpm and int(t[0]) == int(h.bpm):
+            t = t[1:]
+        words = [w for w in t if w.lower() not in FILLER] or t
+        h.name = " ".join(w[:1].upper() + w[1:] if w.islower() else w for w in words)
