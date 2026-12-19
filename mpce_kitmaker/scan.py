@@ -171,6 +171,7 @@ class Hit:
     kind: str = "drum"  # drum | melodic | loop
     bpm: float = None
     key: tuple = None  # (note, is_minor)
+    guessed: bool = False  # name said nothing; filed as perc
 
 
 @dataclass
@@ -242,6 +243,7 @@ def scan(pack_dir, max_seconds=6.0, include_unknown=True, max_melodic_seconds=20
         if secs is None:
             result.skipped.append((rel, "unreadable audio"))
             continue
+        guessed = False
         bpm = detect_bpm(p.stem)
         key = detect_key(p.stem)
 
@@ -267,11 +269,12 @@ def scan(pack_dir, max_seconds=6.0, include_unknown=True, max_melodic_seconds=20
                 result.skipped.append((rel, "unrecognised name"))
                 continue
             drum = "perc"
+            guessed = True
         if secs > max_seconds:
             if drum in ("cymbal", "fx", "vox") and secs <= max_melodic_seconds:
                 pass  # long crashes, risers and vocal phrases are still one-shots
             else:
                 result.skipped.append((rel, f"too long for a one-shot ({secs:.1f}s)"))
                 continue
-        result.hits[drum].append(Hit(p, rel, drum, secs, "drum", bpm, key))
+        result.hits[drum].append(Hit(p, rel, drum, secs, "drum", bpm, key, guessed))
     return result

@@ -5,10 +5,12 @@ a pack, or `build-all` a folder of packs (one expansion each).
 """
 
 import argparse
+import contextlib
+import json
 import sys
 from pathlib import Path
 
-from . import __version__, audio, library
+from . import __version__, audio, guide, library
 from .build import BuildError, Options, build, install, package_xpn, plan
 from .scan import CATEGORIES, MELODIC_LABELS, scan
 from .template import TemplateError
@@ -54,6 +56,46 @@ def _print_scan(result, verbose=False):
                     print(f"      {r}")
 
 
+def _hit_json(h):
+    return {"file": h.rel, "kind": h.kind, "category": h.category, "seconds": round(h.seconds, 3),
+            "bpm": h.bpm, "key": f"{h.key[0]}{'m' if h.key[1] else ''}" if h.key else None,
+            "guessed": h.guessed}
+
+
+def _scan_json(result, pack):
+    return {
+        "pack": str(pack),
+        "drums": {c: len(v) for c, v in result.hits.items() if v},
+        "melodic": {r: len(v) for r, v in result.melodic.items() if v},
+        "loops": len(result.loops),
+        "files": [_hit_json(h) for h in [h for hs in result.hits.values() for h in hs]
+                  + [h for hs in result.melodic.values() for h in hs] + result.loops],
+        "skipped": [{"file": r, "reason": why} for r, why in result.skipped],
+        "issues": guide.diagnose(result),
+    }
+
+
+def _kits_json(kits):
+    return [{"folder": k.folder, "name": k.name, "kind": k.kind, "pads": len(k.pads),
+             "recipes": sorted({p.recipe["role"] for p in k.pads.values()})} for k in kits]
+
+
+def _report_json(report):
+    return {"ok": True, "folder": str(report.folder), "identifier": report.folder.name,
+            "kits": [{"folder": f, "name": n, "kind": k, "pads": p} for f, n, k, p in report.kits],
+            "counts": report.counts, "oneshots": report.oneshots, "loops": report.loops_copied,
+            "cover": report.cover_source, "repeated_categories": sorted(report.reused),
+            "validation": {"errors": report.errors, "warnings": report.warnings,
+                           "notes": report.notes}}
+
+
+def _print_issues(issues):
+    if issues:
+        print("\nIssues / suggestions:")
+        for i in issues:
+            print(f"  [{i['severity']}] {i['detail']}\n      -> {i['suggest']}")
+
+
 def _options(args, title):
     types = tuple(t for t in KIT_TYPES if t not in (args.skip or []))
     return Options(
@@ -77,6 +119,10 @@ def cmd_learn(args):
     lib = library.learn(sources, log=print if args.verbose else (lambda m: None))
     path = library.save(lib, args.library)
     loaded = library.load(path)
+    args.result = {"ok": True, "path": str(path), "recipes": len(loaded.recipes),
+                   "kits": len(loaded.skeletons),
+                   "roles": {r: n for r, (n, _) in loaded.stats().items()},
+                   "instrument_layouts": {k: len(loaded.instrument_sets(k)) for k in ("sub", "texture")}}
     print(f"\n{len(loaded.recipes)} pad recipes from {len(loaded.skeletons)} MPCe kits -> {path}")
     for role, (n, w) in loaded.stats().items():
         print(f"  {role:<11} {n:>4}")
@@ -88,6 +134,10 @@ def cmd_learn(args):
 
 def cmd_library(args):
     lib = _library(args)
+    args.result = {"ok": True, "path": str(lib.path), "recipes": len(lib.recipes),
+                   "kits": len(lib.skeletons),
+                   "roles": {r: n for r, (n, _) in lib.stats().items()},
+                   "sources": sorted({s["source"] for s in lib.skeletons})}
     print(f"{lib.path}: {len(lib.recipes)} recipes, {len(lib.skeletons)} kit skeletons")
     for role, (n, w) in lib.stats().items():
         print(f"  {role:<11} {n:>4} recipes")
@@ -100,13 +150,20 @@ def cmd_library(args):
 def cmd_scan(args):
     result = _scan(args.pack, args)
     _print_scan(result, args.verbose)
+    args.result = dict(ok=True, **_scan_json(result, args.pack))
+    _print_issues(args.result["issues"])
     try:
         lib = _library(args)
     except library.LibraryError as e:
         print(f"\n({e})")
+        args.result["plan"] = None
+        args.result["issues"].append({"id": "no_library", "severity": "error", "detail": str(e),
+                                      "suggest": "run: ./mpce-kitmaker learn"})
         return 0
     opts = _options(args, args.title or Path(args.pack).resolve().name)
     kits, reused, _ = plan(result, lib, opts)
+    args.result["plan"] = _kits_json(kits)
+    args.result["repeated_categories"] = sorted(reused)
     print(f"\nWould build {len(kits)} MPCe kit(s):")
     for k in kits:
         roles = sorted({p.recipe["role"] for p in k.pads.values()})
@@ -130,9 +187,11 @@ def _report(report, args):
         print("  some hits repeat across kits (small categories: "
               + ", ".join(CATEGORIES[c][0] for c in sorted(report.reused)) + ")")
     if args.xpn:
-        print(f"  .xpn for MPC desktop: {package_xpn(report.folder)}")
+        report.xpn = str(package_xpn(report.folder))
+        print(f"  .xpn for MPC desktop: {report.xpn}")
     if args.install_to:
-        print(f"  copied to {install(report.folder, args.install_to)}")
+        report.installed_to = str(install(report.folder, args.install_to))
+        print(f"  copied to {report.installed_to}")
 
 
 INSTALL_HINT = ("\nTo load on your MPC: copy each expansion folder into the 'Expansions' folder at "
@@ -147,8 +206,13 @@ def cmd_build(args):
     _print_scan(result)
     title = args.title or Path(args.pack).resolve().name
     print(f"\nBuilding expansion '{title}' ...")
+    _print_issues(guide.diagnose(result))
     report = build(args.pack, result, lib, args.out, _options(args, title), force=args.force)
+    args.result = _report_json(report)
+    args.result["issues"] = guide.diagnose(result)
     _report(report, args)
+    args.result["xpn"] = getattr(report, "xpn", None)
+    args.result["installed_to"] = getattr(report, "installed_to", None)
     if not args.install_to:
         print(INSTALL_HINT)
     return 0
@@ -161,7 +225,7 @@ def cmd_build_all(args):
     if not root.is_dir():
         raise BuildError(f"{root} is not a folder")
     packs = [p for p in sorted(root.iterdir()) if p.is_dir() and not p.name.startswith(".")]
-    done, failed, skipped = [], [], []
+    done, failed, skipped, built = [], [], [], []
     for pack in packs:
         if (pack / "Expansion.xml").exists() or any(pack.glob("*/Expansion.xml")):
             skipped.append((pack.name, "already an MPC expansion"))
@@ -176,10 +240,17 @@ def cmd_build_all(args):
             report = build(pack, result, lib, args.out, _options(args, pack.name), force=args.force,
                            log=print if args.verbose else (lambda m: None))
             _report(report, args)
+            entry = _report_json(report)
+            entry.update(pack=str(pack), issues=guide.diagnose(result),
+                         xpn=getattr(report, "xpn", None), installed_to=getattr(report, "installed_to", None))
+            built.append(entry)
             done.append(report.folder)
         except (BuildError, TemplateError, audio.AudioError) as e:
             print(f"  failed: {e}")
             failed.append((pack.name, str(e).splitlines()[0]))
+    args.result = {"ok": not failed, "built": built,
+                   "skipped": [{"pack": n, "reason": w} for n, w in skipped],
+                   "failed": [{"pack": n, "error": w} for n, w in failed]}
     print(f"\n{len(done)} expansion(s) built in {Path(args.out).expanduser()}")
     for name, why in skipped:
         print(f"  skipped {name}: {why}")
@@ -188,6 +259,13 @@ def cmd_build_all(args):
     if done and not args.install_to:
         print(INSTALL_HINT)
     return 1 if failed else 0
+
+
+def cmd_guide(args):
+    args.result = guide.as_dict(args.library)
+    if not args.json:
+        print(guide.as_text(args.library))
+    return 0
 
 
 def _scan_opts(p):
@@ -226,6 +304,12 @@ def _kit_opts(p):
                    help=f"where to write expansion folders (default {DEFAULT_OUT})")
     p.add_argument("-f", "--force", action="store_true", help="replace existing builds")
     p.add_argument("-v", "--verbose", action="store_true")
+    _json_opt(p)
+
+
+def _json_opt(p):
+    p.add_argument("--json", action="store_true",
+                   help="print one JSON result object on stdout (progress goes to stderr)")
 
 
 def build_parser():
@@ -234,16 +318,24 @@ def build_parser():
     ap.add_argument("-V", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    g = sub.add_parser("guide", help="the recommended workflow + checks of this machine "
+                                     "(start here; AI agents: use --json)")
+    g.add_argument("--library", default=str(library.DEFAULT_LIBRARY))
+    g.add_argument("--json", action="store_true", help="machine-readable steps, rules and status")
+    g.set_defaults(func=cmd_guide)
+
     le = sub.add_parser("learn", help="build the pad-recipe library from MPCe kits you own")
     le.add_argument("sources", nargs="*",
                     help="folders/.xtd files to learn from (default ~/Music/MPC/packs and templates)")
     le.add_argument("--library", default=str(library.DEFAULT_LIBRARY))
     le.add_argument("-v", "--verbose", action="store_true")
+    _json_opt(le)
     le.set_defaults(func=cmd_learn)
 
     li = sub.add_parser("library", help="show what's in the recipe library")
     li.add_argument("--library", default=str(library.DEFAULT_LIBRARY))
     li.add_argument("-v", "--verbose", action="store_true")
+    _json_opt(li)
     li.set_defaults(func=cmd_library)
 
     b = sub.add_parser("build", help="build one MPCe expansion from a sample pack")
@@ -274,13 +366,24 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    want_json = getattr(args, "json", False)
+    args.result = None
+    out = sys.stdout
     try:
-        return args.func(args)
+        # with --json, everything human-readable goes to stderr; stdout gets one JSON object
+        with contextlib.redirect_stdout(sys.stderr) if want_json else contextlib.nullcontext():
+            code = args.func(args)
     except (BuildError, TemplateError, audio.AudioError, library.LibraryError) as e:
+        if want_json:
+            out.write(json.dumps({"ok": False, "error": str(e)}, indent=2) + "\n")
         print(f"error: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
+    if want_json:
+        out.write(json.dumps(args.result if args.result is not None else {"ok": code == 0},
+                             indent=2, default=str) + "\n")
+    return code
 
 
 if __name__ == "__main__":

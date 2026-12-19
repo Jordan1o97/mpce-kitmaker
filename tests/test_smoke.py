@@ -54,6 +54,37 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(detect_bpm("Loop_128_Am"), 128.0)
 
 
+class AgentInterfaceTest(unittest.TestCase):
+    def test_guide_and_scan_json(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from mpce_kitmaker import cli, guide
+
+        d = guide.as_dict()
+        self.assertEqual([s["step"] for s in d["steps"]], list(range(1, len(d["steps"]) + 1)))
+        self.assertIn("ready", d["status"])
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td) / "Pack"
+            (pack / "Loops").mkdir(parents=True)
+            (pack / "Drums").mkdir()
+            tone(pack / "Loops" / "Groove.wav", 100, 1.0)  # loop with no BPM
+            for i in range(4):
+                tone(pack / "Drums" / f"thing {i}.wav", 300 + i)  # unclear names
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = cli.main(["scan", str(pack), "--json"])
+            self.assertEqual(code, 0)
+            out = json.loads(buf.getvalue())
+            ids = {i["id"] for i in out["issues"]}
+            self.assertIn("loops_without_bpm", ids)
+            self.assertIn("unclear_names", ids)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main(["scan", str(pack / "missing"), "--json"]), 1)
+            self.assertFalse(json.loads(buf.getvalue())["ok"])
+
+
 class BuildTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

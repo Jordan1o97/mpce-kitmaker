@@ -114,6 +114,7 @@ cd mpce-kitmaker
 ## Usage
 
 ```sh
+mpce-kitmaker guide                       # recommended workflow + checks of this machine
 mpce-kitmaker learn [folders...]          # build or refresh the recipe library
 mpce-kitmaker library -v                  # what's in it
 
@@ -122,6 +123,11 @@ mpce-kitmaker build ~/Samples/MyPack --title "My Pack" --manufacturer "Jordan"
 mpce-kitmaker build ~/Samples/MyPack --install-to /Volumes/MPC_SD --xpn
 mpce-kitmaker build-all ~/Samples/Packs   # one expansion per sub-folder; skips ones that are already expansions
 ```
+
+**For AI agents and scripts:** start with `mpce-kitmaker guide --json`, which gives the
+steps, decision rules and this machine's status. `learn`, `library`, `scan`, `build` and
+`build-all` all take `--json` and print one JSON object on stdout, with progress on stderr.
+`scan --json` also lists `issues` with suggested options. See [CLAUDE.md](CLAUDE.md).
 
 Useful options (for `build` and `build-all`):
 
