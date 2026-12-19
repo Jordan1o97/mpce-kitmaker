@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mpce-kitmaker"
+version = "0.1.0"
+description = "Turn drum sample packs into Akai MPC expansions of MPCe (pad X/Y position) kits"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+mpce-kitmaker = "mpce_kitmaker.cli:main"
+
+[tool.setuptools]
+packages = ["mpce_kitmaker", "mpce_kitmaker.vendor"]

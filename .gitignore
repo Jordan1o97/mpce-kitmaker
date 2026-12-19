@@ -1,0 +1,21 @@
+# Templates and packs are commercial / personal content: never commit them.
+*.xtd
+*.xty
+*.xpm
+*.xpn
+*.wav
+*.aif
+*.aiff
+*.mp3
+*.flac
+templates/
+Expansions/
+packs/
+*.partial/
+
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
+.DS_Store

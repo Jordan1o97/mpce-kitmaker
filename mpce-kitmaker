@@ -1,0 +1,15 @@
+#!/bin/sh
+# Run the tool from a checkout without installing it.
+# Picks the first Python 3.9+ whose XML parser (pyexpat) loads: some Homebrew Pythons ship a
+# pyexpat linked against a newer libexpat than macOS provides, which breaks validation.
+DIR="$(cd "$(dirname "$0")" && pwd)"
+for PY in "${MPCE_PYTHON:-}" python3 /usr/bin/python3 python3.13 python3.12 python3.11 python3.10; do
+  [ -n "$PY" ] || continue
+  command -v "$PY" >/dev/null 2>&1 || continue
+  if "$PY" -c 'import sys, pyexpat; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
+    PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m mpce_kitmaker "$@"
+  fi
+done
+echo "mpce-kitmaker: no working Python 3.9+ found (need one whose 'import pyexpat' works)." >&2
+echo "Fix Homebrew's with: brew reinstall expat python, or set MPCE_PYTHON=/path/to/python3" >&2
+exit 1
