@@ -1,4 +1,5 @@
-"""Find the one-shots in a sample pack and sort them into drum categories by name."""
+"""Find the sounds in a sample pack and sort them by name: drum one-shots by category,
+melodic one-shots by instrument family, and loops (with BPM and key when the name gives them)."""
 
 import re
 from dataclasses import dataclass, field
@@ -40,28 +41,93 @@ KEYWORDS = [
                     "rides"}),
     ("shaker",     {"shaker", "shk", "shakers", "tamb", "tambourine", "tamborine", "maraca",
                     "maracas", "cabasa"}),
-    ("808",        {"808", "808s", "sub", "subs", "bass"}),
+    ("808",        {"808", "808s"}),
     ("vox",        {"vox", "vocal", "vocals", "voice", "chant", "chants", "adlib", "adlibs",
                     "shout", "shouts", "spoken"}),
     ("fx",         {"fx", "sfx", "riser", "risers", "impact", "impacts", "sweep", "sweeps",
                     "noise", "whoosh", "reverse", "uplifter", "downlifter", "transition",
-                    "texture", "scratch", "scratches", "vinyl", "laser", "zap"}),
+                    "scratch", "scratches", "vinyl", "laser", "zap"}),
     ("perc",       {"perc", "percs", "percussion", "conga", "congas", "bongo", "bongos",
                     "cowbell", "block", "woodblock", "clave", "claves", "tabla", "timbale",
-                    "timbales", "triangle", "guiro", "agogo", "bell", "bells", "foley", "hit",
+                    "timbales", "triangle", "guiro", "agogo", "foley", "hit",
                     "hits", "djembe", "cajon", "knock", "metal", "tick"}),
 ]
 # "open hat" written as two words, and "open" alongside a hat word.
 OPEN_WORDS = {"open", "opn", "opened"}
 HAT_WORDS = {"hat", "hats", "hh", "hihat", "hihats"}
 
+# Melodic one-shot families, checked in this order.
+MELODIC_ROLES = {
+    "texture": {"pad", "pads", "texture", "textures", "ambient", "drone", "drones", "atmos",
+                "atmosphere", "atmospheres", "soundscape"},
+    "bass": {"bass", "sub", "subs", "subbass", "reese", "bassline"},
+    "keys": {"piano", "rhodes", "ep", "keys", "key", "pianet", "toy", "wurli", "wurlitzer",
+             "organ", "clav", "clavinet", "chord", "chords", "stab", "stabs", "epiano"},
+    "guitar": {"guitar", "guitars", "gtr", "guit"},
+    "orchestral": {"brass", "strings", "string", "flute", "horns", "horn", "orch", "orchestral",
+                   "violin", "cello", "sax", "trumpet", "woodwind", "choir"},
+    "bell": {"bell", "bells", "mallet", "mallets", "marimba", "kalimba", "vibes", "glock",
+             "celesta", "music box"},
+    "synth": {"synth", "synths", "pluck", "plucks", "lead", "leads", "arp", "saw", "square",
+              "poly", "brass synth"},
+    "melodic": {"melodic", "melody", "melodies", "oneshot", "oneshots", "note", "notes", "hook"},
+}
+MELODIC_ORDER = ["texture", "bass", "keys", "guitar", "orchestral", "bell", "synth", "melodic"]
+MELODIC_LABELS = {"texture": "Pads", "bass": "Bass", "keys": "Keys", "guitar": "Guitar",
+                  "orchestral": "Orchestral", "bell": "Bells", "synth": "Synth",
+                  "melodic": "Melodic"}
+
 LOOP_WORDS = {"loop", "loops", "bpm", "break", "breaks", "groove", "grooves", "fill", "fills",
-              "stem", "stems", "construction", "kit-loop", "midi"}
-LOOP_FOLDER_WORDS = {"loop", "loops", "stem", "stems", "construction", "midi", "breaks"}
-MELODIC_WORDS = {"synth", "keys", "piano", "pad", "pads", "lead", "leads", "pluck", "plucks",
-                 "chord", "chords", "guitar", "melody", "melodic", "arp", "strings", "brass",
-                 "organ", "rhodes", "bell-melody", "keygroup", "multisample"}
-BPM_RE = re.compile(r"\b\d{2,3}\s?bpm\b|\bbpm\s?\d{2,3}\b", re.I)
+              "stem", "stems", "construction", "kit-loop"}
+LOOP_FOLDER_WORDS = {"loop", "loops", "stem", "stems", "construction", "breaks", "grooves"}
+SKIP_FOLDER_WORDS = {"midi", "presets", "preset", "project", "projects", "docs"}
+BPM_RE = re.compile(r"(?<![0-9])(\d{2,3})\s?bpm|bpm\s?(\d{2,3})(?![0-9])", re.I)
+BARE_NUM_RE = re.compile(r"(?:^|[ _\-])(\d{2,3})(?:$|[ _\-])")
+KEY_RE = re.compile(r"(?:^|[ _\-(\[])([A-G])([#b]|sharp|flat)?[ _\-]?((?i:minor|major|min|maj)|m(?![a-z]))?(?:\d{1,2})?(?=$|[ _\-)\]])")
+NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+FLATS = {"Db": "C#", "Eb": "D#", "Gb": "F#", "Ab": "G#", "Bb": "A#", "Cb": "B", "Fb": "E"}
+
+
+def melodic_role(words):
+    ws = set(words)
+    for role in MELODIC_ORDER:
+        if ws & MELODIC_ROLES[role]:
+            return role
+    return None
+
+
+def detect_bpm(name):
+    m = BPM_RE.search(name)
+    if m:
+        v = int(m.group(1) or m.group(2))
+        return float(v) if 50 <= v <= 220 else None
+    for m in BARE_NUM_RE.finditer(name):
+        v = int(m.group(1))
+        if 60 <= v <= 200:
+            return float(v)
+    return None
+
+
+def detect_key(name):
+    """('A#', 'Minor') style key from names like 'Pad Bbm', 'Keys_F#_min', 'Loop 90 Am'."""
+    best = None
+    for m in KEY_RE.finditer(" " + name.replace(".", " ") + " "):
+        note, acc, qual = m.group(1), m.group(2) or "", (m.group(3) or "").lower()
+        if acc in ("sharp",):
+            acc = "#"
+        elif acc in ("flat",):
+            acc = "b"
+        n = note + acc
+        n = FLATS.get(n, n)
+        if n not in NOTE_NAMES:
+            continue
+        minor = qual in ("m", "min", "minor")
+        if not acc and not qual and note in ("A",):
+            continue  # a lone "A" is usually a word/letter, not a key
+        best = (n, minor)
+    return best
+
+
 
 
 def tokens(text):
@@ -102,15 +168,23 @@ class Hit:
     rel: str
     category: str
     seconds: float
+    kind: str = "drum"  # drum | melodic | loop
+    bpm: float = None
+    key: tuple = None  # (note, is_minor)
 
 
 @dataclass
 class ScanResult:
     hits: dict = field(default_factory=lambda: {c: [] for c in CATEGORIES})
+    melodic: dict = field(default_factory=lambda: {r: [] for r in MELODIC_ORDER})
+    loops: list = field(default_factory=list)
     skipped: list = field(default_factory=list)  # (rel path, reason)
 
     def count(self):
         return sum(len(v) for v in self.hits.values())
+
+    def melodic_count(self):
+        return sum(len(v) for v in self.melodic.values())
 
 
 def natural_key(s):
@@ -121,8 +195,16 @@ def is_junk(p):
     return any(part.startswith(".") or part == "__MACOSX" for part in p.parts)
 
 
-def scan(pack_dir, max_seconds=6.0, include_unknown=True):
-    """Walk a sample pack and return its drum one-shots, grouped by category."""
+def _drum(words):
+    cat = classify_words(words)
+    if cat == "hat_closed" and set(words) & OPEN_WORDS:
+        cat = "hat_open"
+    return cat
+
+
+def scan(pack_dir, max_seconds=6.0, include_unknown=True, max_melodic_seconds=20.0,
+         max_loop_seconds=60.0):
+    """Walk a sample pack and sort its audio into drums, melodic one-shots and loops."""
     pack_dir = Path(pack_dir)
     result = ScanResult()
     files = [p for p in pack_dir.rglob("*")
@@ -138,37 +220,58 @@ def scan(pack_dir, max_seconds=6.0, include_unknown=True):
         seen.add(stem_key)
 
         name_words = tokens(p.stem)
-        folder_words = []
-        for part in reversed(p.relative_to(pack_dir).parts[:-1]):
-            folder_words.append(tokens(part))
-        all_words = set(name_words).union(*folder_words) if folder_words else set(name_words)
-
+        folder_words = [tokens(part) for part in reversed(p.relative_to(pack_dir).parts[:-1])]
         folder_flat = set().union(*folder_words) if folder_words else set()
-        if (set(name_words) & LOOP_WORDS or folder_flat & LOOP_FOLDER_WORDS
-                or BPM_RE.search(rel)):
-            result.skipped.append((rel, "loop"))
+        if folder_flat & SKIP_FOLDER_WORDS:
+            result.skipped.append((rel, "in a MIDI/preset/project folder"))
             continue
-        cat = classify_words(name_words)
-        if cat is None:
-            for fw in folder_words:  # nearest folder first
-                cat = classify_words(fw)
-                if cat:
+
+        is_loop = bool(set(name_words) & LOOP_WORDS or folder_flat & LOOP_FOLDER_WORDS
+                       or BPM_RE.search(p.stem))
+        # name first, then folders nearest-first; drum names beat melodic names
+        drum = _drum(name_words)
+        mel = None if drum else melodic_role(name_words)
+        if not drum and not mel:
+            for fw in folder_words:
+                drum = _drum(fw)
+                mel = None if drum else melodic_role(fw)
+                if drum or mel:
                     break
-        if cat is None and all_words & MELODIC_WORDS:
-            result.skipped.append((rel, "melodic / not a drum"))
-            continue
-        if cat is None:
-            if not include_unknown:
-                result.skipped.append((rel, "unrecognised name"))
-                continue
-            cat = "perc"
 
         secs = duration_seconds(p)
         if secs is None:
             result.skipped.append((rel, "unreadable audio"))
             continue
-        if secs > max_seconds:
-            result.skipped.append((rel, f"too long for a one-shot ({secs:.1f}s)"))
+        bpm = detect_bpm(p.stem)
+        key = detect_key(p.stem)
+
+        if is_loop:
+            if secs > max_loop_seconds:
+                result.skipped.append((rel, f"loop too long ({secs:.0f}s)"))
+            elif secs < 0.5:
+                result.skipped.append((rel, "loop too short"))
+            else:
+                result.loops.append(Hit(p, rel, mel or drum or "loop", secs, "loop", bpm, key))
             continue
-        result.hits[cat].append(Hit(p, rel, cat, secs))
+        if mel:
+            if secs > max_melodic_seconds:
+                result.skipped.append((rel, f"melodic file too long ({secs:.0f}s)"))
+            else:
+                result.melodic[mel].append(Hit(p, rel, mel, secs, "melodic", bpm, key))
+            continue
+        if drum is None:
+            if secs > max_seconds:
+                result.skipped.append((rel, f"long and unrecognised ({secs:.1f}s)"))
+                continue
+            if not include_unknown:
+                result.skipped.append((rel, "unrecognised name"))
+                continue
+            drum = "perc"
+        if secs > max_seconds:
+            if drum in ("cymbal", "fx", "vox") and secs <= max_melodic_seconds:
+                pass  # long crashes, risers and vocal phrases are still one-shots
+            else:
+                result.skipped.append((rel, f"too long for a one-shot ({secs:.1f}s)"))
+                continue
+        result.hits[drum].append(Hit(p, rel, drum, secs, "drum", bpm, key))
     return result

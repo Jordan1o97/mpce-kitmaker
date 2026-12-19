@@ -11,6 +11,9 @@
 templates/
 Expansions/
 packs/
+# The recipe library is derived from other people's kits: never commit it.
+library/
+recipes*.json*
 *.partial/
 
 __pycache__/

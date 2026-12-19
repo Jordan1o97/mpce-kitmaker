@@ -1,39 +1,77 @@
 # mpce-kitmaker
 
-Turn any drum sample pack into an **Akai MPC expansion full of MPCe kits**: kits whose pads
-play different hits depending on *where* you strike them, on the position-sensing pads of the
+Turn any sample pack into an **Akai MPC expansion full of MPCe kits**: kits whose pads play
+different sounds depending on *where* you strike them, on the position-sensing pads of the
 MPC Live III and MPC XL.
 
-Point it at a folder of one-shots. It sorts them into kicks, snares, hats and so on, builds as
-many 16-pad MPCe kits as the pack can fill, and writes a ready-to-copy expansion folder. Copy
-that folder to `/Expansions/` on your SD card or USB drive and it shows up in the MPC browser
-with its cover art.
+Point it at a pack: drums, melodic one-shots, loops, or all three. It builds every kind of
+MPCe kit the pack can fill and writes one ready-to-copy expansion folder. Copy that folder to
+`/Expansions/` on your SD card or USB drive and it shows up in the MPC browser with its
+cover art.
 
-```
+```sh
+mpce-kitmaker learn                                   # once: learn pad designs from MPCe kits you own
 mpce-kitmaker build ~/Samples/"Dusty Drums Vol 2" --install-to /Volumes/MPC_SD
+mpce-kitmaker build-all ~/Samples                     # every pack folder -> its own expansion
 ```
 
 ## How it works
 
-An MPCe kit (as saved by MPC 3.7+) gives each pad **8 sample layers that crossfade by finger
-position**. Each layer plays one *slice* of a single WAV on that pad. This tool copies that
-structure from a real MPCe kit (the *template*) and pours your samples into it:
+### 1. Learn: a library of MPCe pad recipes
 
-1. **Scan.** Find every one-shot in the pack (wav, aif, flac, mp3, ogg, m4a). Classify each by
-   its file and folder names (kick, snare, clap, closed or open hat, rim, perc, shaker, tom,
-   cymbal, 808, FX, vox). Loops, melodic one-shots and junk files are skipped.
-2. **Slice.** For each pad, join up to 8 hits of one category into one 44.1 kHz / 24-bit WAV.
-   Slice markers are written into the file in MPC's own format (`atem` / `slic` / `smpl`
-   chunks, per Akai's MPC SDK).
-3. **Map.** Clone the template's MPCe pad for every pad and point its 8 position layers at the
-   8 slices. With 16 hits per pad (`--hits-per-pad 16`), each position round-robins between
-   2 hits. Hats share a mute group, so an open hat is choked by a closed one.
-4. **Package.** Write `.xtd` drum tracks with `_[TrackData]` sample folders and audition
-   previews. Optionally add every one-shot in a separate folder, named for MPC's tag browser.
-   Add cover art (the pack's own, or a generated badge) and `Expansion.xml`. Then validate
-   with Akai's own checker.
+`learn` reads the MPCe drum tracks (`.xtd`) you already own and stores every pad as a
+**recipe**, with its samples taken out. Sources include Akai's *MPCe Expressive Kits*, Akai's
+*MPCe Empty Template Kits*, and MPCe kits from third-party expansions.
 
-### Pad layout (bank A)
+A recipe keeps the pad's whole design:
+
+- the X/Y mod links (position → layer crossfade, filter, tune, …)
+- articulations, layer crossfade mode, and per-layer tuning, velocity and level
+- envelopes and filters
+- pad effects
+
+Each recipe is tagged with the kind of sound it was made for: kick, snare, open hat, keys,
+guitar, sub bass, texture, loop, loop slices, and so on.
+
+Whole kits are kept as **skeletons** too, so new kits inherit a real program FX chain, mixer
+and Q-links. The scales of tuned instrument kits (Sub Bass, Textures) are kept as well.
+
+The library lives at `~/Music/MPC/library/recipes.json.gz`. It is derived from other people's
+content, so **it stays on your machine**: it's gitignored, and the tool never uploads or
+packages it. Only kits that respond to pad position are learned from (X, Y, distance from
+centre, or X/Y articulations).
+
+### 2. Scan
+
+Every audio file in the pack (wav, aif, flac, mp3, ogg, m4a) is sorted by its file and folder
+names:
+
+- **Drum one-shots**: kick, snare, clap, closed or open hat, rim, perc, shaker, tom, cymbal,
+  808, FX, vox.
+- **Melodic one-shots**: keys/chords, pads/textures, bass, synth, guitar, orchestral, bells.
+- **Loops**: BPM and key are read from the name when present (`90bpm`, `Loop 128 Am`,
+  `Pad Bbm`, `Keys_F#_min`).
+
+### 3. Build: a random recipe for every pad
+
+Each pad gets a **random recipe for its role**, weighted by how often that design is used, so
+every kit plays a little differently. MPCe (position-responsive) recipes are always preferred.
+A recipe says how many sounds it needs: 1 for an 808 tuned four ways, 4 for an X/Y blend of
+four hats, 8 for a round-robin kit. The pack's sounds are poured into its layers. Choices are
+seeded from the title, so a rebuild comes out the same; change it with `--seed`.
+
+| Folder | What's in it | Modelled on |
+| --- | --- | --- |
+| `MPCe Drum Kits/` | 16 drum pads, layout below | Akai Genre Kits, third-party MPCe kits |
+| `MPCe Melodic Kits/` | Melodic one-shots by family, up to 4 per pad blended by X/Y, all in one sliced WAV | Akai Chords |
+| `MPCe Instruments/` | One bass, 808 or pad sound played up a minor or major scale across 16 pads, with that set's X/Y tone shaping | Akai Sub Bass, Exploratory Textures |
+| `MPCe Loop Kits/` | Up to 4 loops: whole warped loops on A01–A04; loops 1–3 chopped into 16 slices, 4 per pad, picked by X/Y | Akai Genre Kits loop pads |
+| `One Shots/`, `Loops/` | Every sound, named for MPC's tag browser | |
+
+Kit names follow Akai's pattern, `<Genre>-Kit-MPCe-<Pack> 01`. The genre is guessed from the
+title (Trap, Lofi, House, …) or set with `--genre`.
+
+### Drum pad layout (bank A)
 
 | | 1 | 2 | 3 | 4 |
 | --- | --- | --- | --- | --- |
@@ -43,84 +81,71 @@ structure from a real MPCe kit (the *template*) and pours your samples into it:
 | **A01–A04** | Kick | Kick | Snare | Clap |
 
 When a pack has none of a category, that pad falls back to a related one (Clap uses Snare,
-Rim uses Perc, 808 uses Kick, and so on). It stays empty only if nothing fits.
+Rim uses Perc, 808 uses Kick, and so on). Hats share a mute group, so an open hat is choked by
+a closed one.
+
+### 4. Package
+
+Sounds are written as 44.1 kHz / 24-bit WAVs with MPC slice metadata (`atem` / `slic` /
+`smpl`, per Akai's MPC SDK). The tool then adds:
+
+- audition previews in `[Previews]`
+- cover art: the pack's own, or a generated badge
+- `Expansion.xml`
+
+Finally the whole folder is validated with Akai's own checker.
 
 ## Requirements
 
 - macOS or Linux, Python 3.9+ (standard library only)
 - `ffmpeg` (`brew install ffmpeg`)
-- An **MPCe template**: a drum track (`.xtd`) saved from an MPCe kit on your MPC, or the MPCe
-  kit from an expansion you own. Put it in `~/Music/MPC/templates/`, set `$MPCE_TEMPLATE`, or
-  pass `--template`. Templates are not included in this repo: they belong to whoever made them.
-- MPC 3.11 or later to load expansion folders on standalone.
+- MPCe kits you own to learn from, in `~/Music/MPC/packs/` or `~/Music/MPC/templates/` (or
+  pass folders to `learn`). The more you own, the more varied your kits.
+- MPC 3.11 or later to load expansion folders on standalone; a Live III or XL for MPCe.
 
 ## Install
 
 ```sh
 git clone https://github.com/Jordan1o97/mpce-kitmaker.git
 cd mpce-kitmaker
-./mpce-kitmaker --help            # run in place
-# or: pipx install .   /   pip install --user .
+./mpce-kitmaker --help            # run in place (picks a Python with working XML support)
 ```
 
 ## Usage
 
 ```sh
-# Preview how a pack will be sorted. Writes nothing.
-mpce-kitmaker scan ~/Samples/MyPack -v
+mpce-kitmaker learn [folders...]          # build or refresh the recipe library
+mpce-kitmaker library -v                  # what's in it
 
-# See which template pad is used as the MPCe model
-mpce-kitmaker template
-
-# Build into ~/Music/MPC/Expansions/<identifier>/
+mpce-kitmaker scan ~/Samples/MyPack -v    # how a pack will be sorted and which kits it makes
 mpce-kitmaker build ~/Samples/MyPack --title "My Pack" --manufacturer "Jordan"
-
-# Build and copy straight to the MPC's SD card
-mpce-kitmaker build ~/Samples/MyPack --install-to /Volumes/MPC_SD
-
-# Also make a .xpn for drag-and-drop install on MPC desktop
-mpce-kitmaker build ~/Samples/MyPack --xpn
+mpce-kitmaker build ~/Samples/MyPack --install-to /Volumes/MPC_SD --xpn
+mpce-kitmaker build-all ~/Samples/Packs   # one expansion per sub-folder; skips ones that are already expansions
 ```
 
-Useful options:
+Useful options (for `build` and `build-all`):
 
 | Option | Default | |
 | --- | --- | --- |
-| `--hits-per-pad N` | 8 | Hits per pad. 8 gives one per position layer; 16 adds round robin |
-| `--max-kits N` | 24 | Cap on kits built |
-| `--max-seconds S` | 6 | Longer files are treated as loops and skipped |
+| `--seed X` | title | Different random recipe choices |
+| `--genre G` | guessed | Kit name prefix, e.g. `Trap` |
+| `--skip TYPE` | | Leave out `drum`, `melodic`, `instrument` or `loop` kits (repeatable) |
+| `--instruments all` | `auto` | Make tuned 16-pad kits from every melodic sound, not just bass, 808 and pads |
+| `--max-kits N` | 24 | Cap per kit type |
+| `--fx off` | on | Bypass the program insert effects inherited from the learned kit |
 | `--strict-names` | off | Skip files whose names don't say what they are (default: treat them as perc) |
-| `--fx on` | off | Keep the template's insert-effect chain active (off = present but bypassed) |
-| `--no-oneshots` | | Leave out the loose one-shot folder |
-| `--no-previews` | | Skip rendering kit audition MP3s |
-| `--no-trim` | | Keep leading and trailing silence on hits |
+| `--no-oneshots` / `--no-previews` / `--no-trim` | | |
 | `--identifier` | `personal.<manufacturer>.<title>` | Must stay the same across versions of a pack |
+| `-o DIR` | `~/Music/MPC/Expansions` | Output folder |
 | `--force` | | Replace an existing build |
-
-## Output
-
-```
-personal.jordan.mypack/
-├── Expansion.xml
-├── Expansion.png
-├── MPCe Kits/
-│   ├── Kit-MPCe-My Pack 01.xtd
-│   ├── Kit-MPCe-My Pack 01_[TrackData]/   one sliced WAV per pad
-│   └── [Previews]/Kit-MPCe-My Pack 01.xtd.mp3
-└── One Shots/
-    ├── Kick/Kick-My Pack-Hard 01.wav
-    └── ...
-```
 
 ## Notes and limits
 
-- Akai hasn't published what each `layerCrossfade` mode means or exactly which layer sits
-  where on the pad surface. This tool reuses the template pad's settings unchanged, so new
-  kits respond like the template kit. Load your first build and check it feels right.
-- Pads use the template's MPCe pad model as-is, including its envelope, filter and mixer
-  settings. Change the model with `--archetype-pad`.
 - Classification is name-based. Run `scan -v` first on oddly named packs.
-- Only use sample packs you have the rights to.
+- Tuned instrument kits assume the sound is pitched at its key's root (C if there's no key in
+  the name).
+- Loop pads warp to the BPM in the file name. Loops without one play unwarped.
+- Only use sample packs and kits you have the rights to.
 
 Built from the specs in Akai's [MPC SDK](https://github.com/inmusic-software/mpc-sdk) (MIT).
 `mpce_kitmaker/vendor/make_xpn.py` is copied from it unchanged.

@@ -1,29 +1,47 @@
-"""mpce-kitmaker: turn a drum sample pack into an MPC expansion of MPCe kits."""
+"""mpce-kitmaker: turn sample packs into MPC expansions of MPCe kits.
+
+First run `learn` once to build your pad-recipe library from MPCe kits you own; then `build`
+a pack, or `build-all` a folder of packs (one expansion each).
+"""
 
 import argparse
 import sys
 from pathlib import Path
 
-from . import __version__, audio
-from .build import BuildError, Options, build, install, package_xpn, plan_kits, PAD_LAYOUT
-from .scan import CATEGORIES, scan
-from .template import Template, TemplateError, find_template
+from . import __version__, audio, library
+from .build import BuildError, Options, build, install, package_xpn, plan
+from .scan import CATEGORIES, MELODIC_LABELS, scan
+from .template import TemplateError
 
 DEFAULT_OUT = Path.home() / "Music" / "MPC" / "Expansions"
+KIT_TYPES = ("drum", "melodic", "instrument", "loop")
 
 
-def _scan(args):
-    if not Path(args.pack).is_dir():
-        raise BuildError(f"{args.pack} is not a folder")
-    print(f"Scanning {args.pack} ...")
-    return scan(args.pack, max_seconds=args.max_seconds, include_unknown=not args.strict_names)
+def _scan(pack, args, quiet=False):
+    if not Path(pack).is_dir():
+        raise BuildError(f"{pack} is not a folder")
+    if not quiet:
+        print(f"Scanning {pack} ...")
+    return scan(pack, max_seconds=args.max_seconds, include_unknown=not args.strict_names)
 
 
 def _print_scan(result, verbose=False):
-    print(f"\nFound {result.count()} drum one-shots:")
+    print(f"\nDrum one-shots: {result.count()}")
     for cat, hits in result.hits.items():
         if hits:
             print(f"  {CATEGORIES[cat][0]:<11} {len(hits):>5}")
+    print(f"Melodic one-shots: {result.melodic_count()}")
+    for role, hits in result.melodic.items():
+        if hits:
+            print(f"  {MELODIC_LABELS[role]:<11} {len(hits):>5}")
+    print(f"Loops: {len(result.loops)}"
+          + (f" ({sum(1 for h in result.loops if h.bpm)} with a BPM in the name)" if result.loops else ""))
+    if verbose:
+        for h in [h for hs in result.hits.values() for h in hs] + \
+                 [h for hs in result.melodic.values() for h in hs] + result.loops:
+            extra = " ".join(x for x in (f"{h.bpm:g} BPM" if h.bpm else "",
+                                         f"key {h.key[0]}{'m' if h.key[1] else ''}" if h.key else "") if x)
+            print(f"  [{h.kind}:{h.category}] {h.rel}" + (f"  ({extra})" if extra else ""))
     if result.skipped:
         reasons = {}
         for rel, why in result.skipped:
@@ -36,57 +54,74 @@ def _print_scan(result, verbose=False):
                     print(f"      {r}")
 
 
-def cmd_scan(args):
-    result = _scan(args)
-    _print_scan(result, args.verbose)
-    if args.verbose:
-        for cat, hits in result.hits.items():
-            for h in hits:
-                print(f"  [{CATEGORIES[cat][0]}] {h.rel}")
-    if result.count():
-        kits, reused, unused = plan_kits(result, args.hits_per_pad, args.max_kits)
-        print(f"\nWould build {len(kits)} MPCe kit(s), {args.hits_per_pad} hits per pad max.")
-        for pad, (cat, fb) in enumerate(PAD_LAYOUT):
-            print(f"  pad A{pad + 1:02d}: {CATEGORIES[cat][0]}"
-                  + (f" (else {', '.join(CATEGORIES[c][0] for c in fb)})" if fb else ""))
-        if reused:
-            print("Some hits repeat across kits (not enough of: "
-                  + ", ".join(CATEGORIES[c][0] for c in sorted(reused)) + ")")
-        if unused:
-            print("Not placed on any pad (raise --max-kits to use them): "
-                  + ", ".join(f"{CATEGORIES[c][0]} {n}" for c, n in unused.items()))
-    return 0
-
-
-def cmd_template(args):
-    t = Template(find_template(args.template), args.archetype_pad)
-    print(f"Template: {t.path}")
-    print(f"Track: {t.track_name!r}  header: {t.header.decode().splitlines()[:3]}")
-    print("pad  xfade  zone  layers  mute  mono  samples")
-    for i, names, xf, zpt, nl, mg, mono in t.describe():
-        mark = "  <- MPCe pad copied for every new pad" if i == t.archetype_index else ""
-        print(f"{i:>3}  {xf:>5}  {zpt:>4}  {nl:>6}  {mg:>4}  {str(mono):>5}  {', '.join(names)}{mark}")
-    return 0
-
-
-def cmd_build(args):
-    audio.require_ffmpeg()
-    template = Template(find_template(args.template), args.archetype_pad)
-    print(f"Template: {template.path.name} (pad {template.archetype_index} is the MPCe pad model)")
-    result = _scan(args)
-    _print_scan(result)
-    title = args.title or Path(args.pack).resolve().name
-    opts = Options(
-        title=title, manufacturer=args.manufacturer, identifier=args.identifier,
-        version=args.version, description=args.description, hits_per_pad=args.hits_per_pad,
-        max_kits=args.max_kits, fx=args.fx == "on", oneshots=not args.no_oneshots,
-        previews=not args.no_previews, trim=not args.no_trim, cover=args.cover,
+def _options(args, title):
+    types = tuple(t for t in KIT_TYPES if t not in (args.skip or []))
+    return Options(
+        title=title, manufacturer=args.manufacturer, identifier=getattr(args, "identifier", ""),
+        version=args.version, description=getattr(args, "description", ""), genre=args.genre,
+        max_kits=args.max_kits, max_voices=args.max_voices, max_instruments=args.max_instruments,
+        instrument_sources=args.instruments, kit_types=types, fx=args.fx == "on",
+        oneshots=not args.no_oneshots, previews=not args.no_previews, trim=not args.no_trim,
+        cover=getattr(args, "cover", ""), seed=args.seed,
     )
-    print(f"\nBuilding expansion '{title}' ...")
-    report = build(args.pack, result, template, args.out, opts, force=args.force)
 
+
+def _library(args):
+    lib = library.load(args.library)
+    return lib
+
+
+def cmd_learn(args):
+    sources = args.sources or [str(p) for p in library.DEFAULT_SOURCES]
+    print("Learning MPCe pad recipes from:\n  " + "\n  ".join(sources))
+    lib = library.learn(sources, log=print if args.verbose else (lambda m: None))
+    path = library.save(lib, args.library)
+    loaded = library.load(path)
+    print(f"\n{len(loaded.recipes)} pad recipes from {len(loaded.skeletons)} MPCe kits -> {path}")
+    for role, (n, w) in loaded.stats().items():
+        print(f"  {role:<11} {n:>4}")
+    sets = {k: len(loaded.instrument_sets(k)) for k in ("sub", "texture")}
+    print(f"Tuned instrument layouts: {sets['sub']} bass, {sets['texture']} pad/texture")
+    print("(This library is built from your packs: keep it private, don't share or commit it.)")
+    return 0
+
+
+def cmd_library(args):
+    lib = _library(args)
+    print(f"{lib.path}: {len(lib.recipes)} recipes, {len(lib.skeletons)} kit skeletons")
+    for role, (n, w) in lib.stats().items():
+        print(f"  {role:<11} {n:>4} recipes")
+        if args.verbose:
+            for r in sorted(lib.by_role[role], key=lambda r: -r["weight"]):
+                print(f"      {r['voices']} voice(s) x{r['weight']}  {r['source']}")
+    return 0
+
+
+def cmd_scan(args):
+    result = _scan(args.pack, args)
+    _print_scan(result, args.verbose)
+    try:
+        lib = _library(args)
+    except library.LibraryError as e:
+        print(f"\n({e})")
+        return 0
+    opts = _options(args, args.title or Path(args.pack).resolve().name)
+    kits, reused, _ = plan(result, lib, opts)
+    print(f"\nWould build {len(kits)} MPCe kit(s):")
+    for k in kits:
+        roles = sorted({p.recipe["role"] for p in k.pads.values()})
+        print(f"  {k.folder}/{k.name}  ({len(k.pads)} pads; recipes: {', '.join(roles)})")
+    if reused:
+        print("Some hits repeat across kits (small categories: "
+              + ", ".join(CATEGORIES[c][0] for c in sorted(reused)) + ")")
+    return 0
+
+
+def _report(report, args):
     print(f"\nDone: {report.folder}")
-    print(f"  {len(report.kits)} MPCe kits, {report.oneshots} one-shots, cover: {report.cover_source}")
+    counts = ", ".join(f"{n} {k}" for k, n in report.counts.items())
+    print(f"  {len(report.kits)} MPCe kits ({counts}); {report.oneshots} one-shots, "
+          f"{report.loops_copied} loops; cover: {report.cover_source}")
     for w in report.warnings:
         print(f"  warning: {w}")
     for n in report.notes:
@@ -94,70 +129,146 @@ def cmd_build(args):
     if report.reused:
         print("  some hits repeat across kits (small categories: "
               + ", ".join(CATEGORIES[c][0] for c in sorted(report.reused)) + ")")
-    if report.unused:
-        print("  hits not placed on pads (raise --max-kits): "
-              + ", ".join(f"{CATEGORIES[c][0]} {n}" for c, n in report.unused.items()))
     if args.xpn:
         print(f"  .xpn for MPC desktop: {package_xpn(report.folder)}")
     if args.install_to:
         print(f"  copied to {install(report.folder, args.install_to)}")
-    else:
-        print("\nTo load it on your MPC: copy the folder above into the 'Expansions' folder at the "
-              "root of your SD card / USB drive (or rerun with --install-to /Volumes/<DRIVE>),\n"
-              "then open Browser > Expansions. Needs MPC 3.11 or later.")
+
+
+INSTALL_HINT = ("\nTo load on your MPC: copy each expansion folder into the 'Expansions' folder at "
+                "the root of your SD card / USB drive (or rerun with --install-to /Volumes/<DRIVE>),\n"
+                "then open Browser > Expansions. Needs MPC 3.11 or later; MPCe needs a Live III / XL.")
+
+
+def cmd_build(args):
+    audio.require_ffmpeg()
+    lib = _library(args)
+    result = _scan(args.pack, args)
+    _print_scan(result)
+    title = args.title or Path(args.pack).resolve().name
+    print(f"\nBuilding expansion '{title}' ...")
+    report = build(args.pack, result, lib, args.out, _options(args, title), force=args.force)
+    _report(report, args)
+    if not args.install_to:
+        print(INSTALL_HINT)
     return 0
 
 
-def _common(p):
-    p.add_argument("pack", help="sample pack folder (searched recursively)")
-    p.add_argument("--hits-per-pad", type=int, default=8,
-                   help="hits sliced onto each pad (8 = one per MPCe layer; 16 = 2-step round "
-                        "robin per position). Default 8")
-    p.add_argument("--max-kits", type=int, default=24, help="most kits to build (default 24)")
+def cmd_build_all(args):
+    audio.require_ffmpeg()
+    lib = _library(args)
+    root = Path(args.packs).expanduser()
+    if not root.is_dir():
+        raise BuildError(f"{root} is not a folder")
+    packs = [p for p in sorted(root.iterdir()) if p.is_dir() and not p.name.startswith(".")]
+    done, failed, skipped = [], [], []
+    for pack in packs:
+        if (pack / "Expansion.xml").exists() or any(pack.glob("*/Expansion.xml")):
+            skipped.append((pack.name, "already an MPC expansion"))
+            continue
+        print(f"\n=== {pack.name} ===")
+        try:
+            result = _scan(pack, args, quiet=True)
+            if not (result.count() or result.melodic_count() or result.loops):
+                skipped.append((pack.name, "no usable audio"))
+                continue
+            print(f"  {result.count()} drums, {result.melodic_count()} melodic, {len(result.loops)} loops")
+            report = build(pack, result, lib, args.out, _options(args, pack.name), force=args.force,
+                           log=print if args.verbose else (lambda m: None))
+            _report(report, args)
+            done.append(report.folder)
+        except (BuildError, TemplateError, audio.AudioError) as e:
+            print(f"  failed: {e}")
+            failed.append((pack.name, str(e).splitlines()[0]))
+    print(f"\n{len(done)} expansion(s) built in {Path(args.out).expanduser()}")
+    for name, why in skipped:
+        print(f"  skipped {name}: {why}")
+    for name, why in failed:
+        print(f"  FAILED {name}: {why}")
+    if done and not args.install_to:
+        print(INSTALL_HINT)
+    return 1 if failed else 0
+
+
+def _scan_opts(p):
     p.add_argument("--max-seconds", type=float, default=6.0,
-                   help="longer files are treated as loops and skipped (default 6)")
+                   help="longest drum one-shot (default 6; longer cymbals/FX/vox up to 20)")
     p.add_argument("--strict-names", action="store_true",
                    help="skip files whose names don't say what they are (default: treat as perc)")
 
 
+def _kit_opts(p):
+    p.add_argument("--library", default=str(library.DEFAULT_LIBRARY),
+                   help=f"pad recipe library (default {library.DEFAULT_LIBRARY})")
+    p.add_argument("-m", "--manufacturer", default="MPCe Kitmaker", help="shown next to the title")
+    p.add_argument("--version", dest="version", default="1.0.0", help="expansion version")
+    p.add_argument("--genre", default=None,
+                   help="genre prefix for kit names, e.g. Trap (default: guessed from the title)")
+    p.add_argument("--seed", default=None,
+                   help="random seed for recipe choices (default: from the title, so rebuilds match)")
+    p.add_argument("--max-kits", type=int, default=24, help="most kits of each type (default 24)")
+    p.add_argument("--max-voices", type=int, default=8, help="most sounds on one drum pad (default 8)")
+    p.add_argument("--max-instruments", type=int, default=12,
+                   help="most tuned instrument kits per pack (default 12)")
+    p.add_argument("--instruments", choices=["auto", "all", "none"], default="auto",
+                   help="which melodic sounds get a tuned 16-pad instrument kit: auto = bass/808 and "
+                        "pads/textures, all = every melodic one-shot (default auto)")
+    p.add_argument("--skip", action="append", choices=KIT_TYPES,
+                   help="don't build this kit type (repeatable)")
+    p.add_argument("--fx", choices=["off", "on"], default="on",
+                   help="program insert effects from the learned kits active (on) or bypassed")
+    p.add_argument("--no-oneshots", action="store_true", help="don't include loose one-shots/loops")
+    p.add_argument("--no-previews", action="store_true", help="don't render kit audition previews")
+    p.add_argument("--no-trim", action="store_true", help="keep leading/trailing silence on drum hits")
+    p.add_argument("--xpn", action="store_true", help="also package a .xpn (MPC desktop install)")
+    p.add_argument("--install-to", help="drive to copy into, e.g. /Volumes/MPC (writes /Expansions/<id>)")
+    p.add_argument("-o", "--out", default=str(DEFAULT_OUT),
+                   help=f"where to write expansion folders (default {DEFAULT_OUT})")
+    p.add_argument("-f", "--force", action="store_true", help="replace existing builds")
+    p.add_argument("-v", "--verbose", action="store_true")
+
+
 def build_parser():
-    ap = argparse.ArgumentParser(prog="mpce-kitmaker", description=__doc__)
-    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    ap = argparse.ArgumentParser(prog="mpce-kitmaker", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-V", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    b = sub.add_parser("build", help="build an MPCe expansion from a sample pack")
-    _common(b)
-    b.add_argument("-o", "--out", default=str(DEFAULT_OUT),
-                   help=f"where to write the expansion folder (default {DEFAULT_OUT})")
+    le = sub.add_parser("learn", help="build the pad-recipe library from MPCe kits you own")
+    le.add_argument("sources", nargs="*",
+                    help="folders/.xtd files to learn from (default ~/Music/MPC/packs and templates)")
+    le.add_argument("--library", default=str(library.DEFAULT_LIBRARY))
+    le.add_argument("-v", "--verbose", action="store_true")
+    le.set_defaults(func=cmd_learn)
+
+    li = sub.add_parser("library", help="show what's in the recipe library")
+    li.add_argument("--library", default=str(library.DEFAULT_LIBRARY))
+    li.add_argument("-v", "--verbose", action="store_true")
+    li.set_defaults(func=cmd_library)
+
+    b = sub.add_parser("build", help="build one MPCe expansion from a sample pack")
+    b.add_argument("pack", help="sample pack folder (searched recursively)")
     b.add_argument("-t", "--title", help="expansion title (default: pack folder name)")
-    b.add_argument("-m", "--manufacturer", default="MPCe Kitmaker", help="shown next to the title")
     b.add_argument("--identifier", default="",
                    help="reverse-DNS id, e.g. personal.yourname.packname (default derived)")
-    b.add_argument("--version", dest="version", default="1.0.0", help="expansion version")
     b.add_argument("--description", default="")
-    b.add_argument("--template", help="MPCe drum track (.xtd) to copy pad settings from "
-                                      "(default: first .xtd in ~/Music/MPC/templates or $MPCE_TEMPLATE)")
-    b.add_argument("--archetype-pad", type=int, help="template pad index to use as the MPCe pad model")
-    b.add_argument("--fx", choices=["off", "on"], default="off",
-                   help="leave the template's insert effects bypassed (off) or active (on)")
     b.add_argument("--cover", default="", help="cover image (default: pack artwork, else generated)")
-    b.add_argument("--no-oneshots", action="store_true", help="don't include the loose one-shots")
-    b.add_argument("--no-previews", action="store_true", help="don't render kit audition previews")
-    b.add_argument("--no-trim", action="store_true", help="keep leading/trailing silence on hits")
-    b.add_argument("--xpn", action="store_true", help="also package a .xpn (MPC desktop install)")
-    b.add_argument("--install-to", help="drive to copy into, e.g. /Volumes/MPC (writes /Expansions/<id>)")
-    b.add_argument("-f", "--force", action="store_true", help="replace an existing build")
+    _scan_opts(b)
+    _kit_opts(b)
     b.set_defaults(func=cmd_build)
 
-    s = sub.add_parser("scan", help="show how a pack would be sorted into kits (writes nothing)")
-    _common(s)
-    s.add_argument("-v", "--verbose", action="store_true", help="list every file")
-    s.set_defaults(func=cmd_scan)
+    ba = sub.add_parser("build-all", help="build one expansion per pack folder inside a folder")
+    ba.add_argument("packs", help="folder whose sub-folders are sample packs")
+    _scan_opts(ba)
+    _kit_opts(ba)
+    ba.set_defaults(func=cmd_build_all)
 
-    t = sub.add_parser("template", help="show the MPCe template's pads")
-    t.add_argument("template", nargs="?", help="template .xtd (default: auto)")
-    t.add_argument("--archetype-pad", type=int)
-    t.set_defaults(func=cmd_template)
+    s = sub.add_parser("scan", help="show how a pack would be sorted into kits (writes nothing)")
+    s.add_argument("pack")
+    s.add_argument("-t", "--title")
+    _scan_opts(s)
+    _kit_opts(s)
+    s.set_defaults(func=cmd_scan)
     return ap
 
 
@@ -165,7 +276,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (BuildError, TemplateError, audio.AudioError) as e:
+    except (BuildError, TemplateError, audio.AudioError, library.LibraryError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

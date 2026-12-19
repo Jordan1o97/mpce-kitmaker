@@ -1,10 +1,21 @@
-"""Turn a scanned sample pack into an MPC expansion folder full of MPCe kits."""
+"""Turn a scanned sample pack into an MPC expansion of MPCe kits.
 
-import math
+Kit types (each in its own folder, named the way Akai names its MPCe content):
+
+  MPCe Drum Kits     16 drum pads; every pad gets a random recipe for its sound's role.
+  MPCe Melodic Kits  melodic one-shots, up to 4 per pad blended by X/Y (like Akai's Chords).
+  MPCe Instruments   one bass / pad sound played up a scale across 16 pads (like Akai's Sub
+                     Bass and Exploratory Textures), with that set's X/Y tone shaping.
+  MPCe Loop Kits     up to 4 loops: whole (warped) loops on the bottom row, and each of the
+                     first three loops chopped into 16 slices, 4 per pad, picked by X/Y.
+"""
+
+import random
 import re
 import shutil
 import subprocess
 import tempfile
+import wave
 from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,11 +23,12 @@ from xml.sax.saxutils import escape
 
 from . import audio
 from .cover import convert_image, draw_cover, find_pack_image
-from .scan import CATEGORIES
-from .template import Template, save_xtd
+from .library import Library
+from .scan import CATEGORIES, MELODIC_LABELS, MELODIC_ORDER, NOTE_NAMES
+from .template import SampleRef, build_track, fill_recipe, save_xtd, sounds_needed
 from .vendor import make_xpn
 
-# 16 pads, bank A. Pad 0 is A01 (bottom-left). (category, fallback categories)
+# Drum kit: 16 pads, bank A. Pad 0 is A01 (bottom-left). (category, fallback categories)
 PAD_LAYOUT = [
     ("kick", []),            ("kick", []),            ("snare", []),          ("clap", ["snare"]),
     ("hat_closed", []),      ("hat_closed", []),      ("hat_open", ["cymbal", "hat_closed"]),
@@ -25,8 +37,26 @@ PAD_LAYOUT = [
     ("cymbal", ["hat_open"]), ("808", ["kick"]),      ("fx", ["vox", "perc"]),
     ("vox", ["fx", "perc"]),
 ]
+# Recipe roles to fall back on when the library has none for a drum role.
+RECIPE_FALLBACKS = {
+    "kick": ["808", "tom"], "snare": ["clap", "rim"], "clap": ["snare"], "hat_closed": ["hat_open", "shaker"],
+    "hat_open": ["cymbal", "hat_closed"], "rim": ["perc", "snare"], "perc": ["tom", "shaker"],
+    "shaker": ["perc", "hat_closed"], "tom": ["perc", "kick"], "cymbal": ["hat_open"],
+    "808": ["bass", "kick"], "fx": ["perc", "vox"], "vox": ["fx", "perc"],
+}
+MELODIC_RECIPE_FALLBACKS = ["keys", "synth", "guitar", "orchestral", "melodic", "texture", "bell"]
+MELODIC_COLOURS = {"texture": 0x6040FF, "bass": 0xFF0060, "keys": 0xFFC040, "guitar": 0xFF8040,
+                   "orchestral": 0xC0A060, "bell": 0x40FFD0, "synth": 0x40A0FF, "melodic": 0xA0FF40}
+LOOP_COLOUR, SLICE_COLOURS = 0xFFFFFF, [0xFF4040, 0x40FF80, 0x4080FF]
 HAT_MUTE_GROUP = 1
-LETTERS = "ABCDEFGHIJKLMNOP"
+MINOR_LADDER = [0, 2, 3, 5, 7, 8, 10, 12, 14, 15, 17, 19, 20, 22, 24, 26]
+MAJOR_LADDER = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24, 26]
+GENRES = ["Chilled Trap", "Trap", "Drill", "Phonk", "HipHop", "Hip Hop", "BoomBap", "Boom Bap",
+          "Lofi", "Lo-Fi", "RnB", "R&B", "NeoSoul", "Neo Soul", "Soul", "House", "Deep House",
+          "Tech House", "Techno", "DnB", "Drum & Bass", "Jungle", "Garage", "UK Garage", "Grime",
+          "Afrobeats", "Afro", "Amapiano", "Reggaeton", "Dancehall", "Pop", "EDM", "Dubstep",
+          "Ambient", "Jazz", "Funk", "Disco", "Gospel", "Rock", "Cinematic", "Future Bass",
+          "Electronica", "Breakbeat", "Footwork", "Jersey"]
 
 
 class BuildError(Exception):
@@ -40,32 +70,65 @@ class Options:
     identifier: str = ""
     version: str = "1.0.0"
     description: str = ""
-    hits_per_pad: int = 8
+    genre: str = ""
     max_kits: int = 24
-    fx: bool = False
+    max_voices: int = 8
+    max_instruments: int = 12
+    instrument_sources: str = "auto"  # auto | all | none
+    kit_types: tuple = ("drum", "melodic", "instrument", "loop")
+    loop_slices: int = 16
+    fx: bool = True
     oneshots: bool = True
     previews: bool = True
     trim: bool = True
     cover: str = ""
+    seed: object = None
     preview_bpm: float = 92.0
+
+
+@dataclass
+class PadPlan:
+    label: str
+    colour: int
+    recipe: dict
+    hits: list = field(default_factory=list)  # Hit objects, one per recipe voice
+    loop: object = None        # Hit for loop pads
+    loop_slices: list = None   # slice indexes into the shared loop file (None = whole loop)
+    extra_tune: int = 0
+    mute_group: int = None
+    mono: bool = None
+
+
+@dataclass
+class KitPlan:
+    kind: str          # drum | melodic | instrument | loop
+    name: str
+    folder: str
+    skeleton_type: str
+    pads: dict = field(default_factory=dict)
+    key: tuple = None
+    bpm: float = None
 
 
 @dataclass
 class BuildReport:
     folder: Path = None
-    kits: list = field(default_factory=list)  # (kit name, {pad: (label, n hits)})
+    kits: list = field(default_factory=list)  # (folder/name, kind, pads)
+    counts: dict = field(default_factory=dict)
     reused: set = field(default_factory=set)
-    unused: dict = field(default_factory=dict)
     oneshots: int = 0
+    loops_copied: int = 0
     cover_source: str = ""
     errors: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     notes: list = field(default_factory=list)
 
 
+# ------------------------------------------------------------------------------- naming
+
 def clean_name(text, limit=40):
     text = text.replace("-", " ").replace("_", " ")
-    text = re.sub(r"[^A-Za-z0-9 &'.()!]", "", text)
+    text = re.sub(r"[^A-Za-z0-9 &'.()!#]", "", text)
     text = re.sub(r"\s+", " ", text).strip(" .")
     return text[:limit].strip() or "Pack"
 
@@ -85,85 +148,193 @@ def normalise_version(v):
     return ".".join(parts + ["0"] * (4 - len(parts)))
 
 
-def plan_kits(scan_result, hits_per_pad, max_kits):
-    """Decide how many kits to make and which hits go on which pad.
+def detect_genre(title):
+    low = " " + re.sub(r"[^a-z0-9& ]", " ", title.lower()) + " "
+    for g in GENRES:
+        if f" {g.lower()} " in low:
+            return g.replace(" ", "").replace("-", "").replace("&", "n")
+    return ""
 
-    Returns (kits, reused_categories, unused_counts) where kits is a list of
-    {pad_index: (category, [Hit, ...])}.
-    """
-    pools = {c: list(v) for c, v in scan_result.hits.items()}
-    # Which category feeds each pad (its own, else the first fallback that has hits).
+
+def key_text(key):
+    if not key:
+        return None
+    return f"{key[0]} {'Natural Minor' if key[1] else 'Major'}"
+
+
+def key_short(key):
+    return f"{key[0]}{'m' if key[1] else ''}" if key else ""
+
+
+def prefixed(genre, kind_tag, rest):
+    return f"{genre}-{kind_tag}-MPCe-{rest}" if genre else f"{kind_tag}-MPCe-{rest}"
+
+
+# ------------------------------------------------------------------------------ planning
+
+def _draw(pool, cursor, n, reused, src):
+    out = []
+    for _ in range(n):
+        i = cursor[src] % len(pool)
+        if cursor[src] >= len(pool):
+            reused.add(src)
+        out.append(pool[i])
+        cursor[src] += 1
+    return out
+
+
+def plan_drum_kits(scan_result, lib: Library, rng, opts, pack, genre):
+    pools = {c: list(v) for c, v in scan_result.hits.items() if v}
+    if not pools:
+        return [], set()
     sources = {}
     for pad, (cat, fallbacks) in enumerate(PAD_LAYOUT):
         src = next((c for c in [cat] + fallbacks if pools.get(c)), None)
         if src:
             sources[pad] = (cat, src)
-    if not sources:
-        raise BuildError("no usable drum one-shots found in the pack")
-    # Only a category's own pads consume its hits; fallback pads borrow from them below.
-    pads_per_source = {}
-    for cat, src in sources.values():
-        if cat == src:
-            pads_per_source[src] = pads_per_source.get(src, 0) + 1
-    for cat, src in sources.values():
-        pads_per_source.setdefault(src, 1)  # a source used only as a fallback
-
-    # Enough kits that the biggest category fits at hits_per_pad per pad.
-    demand = max(len(pools[s]) / float(hits_per_pad * n) for s, n in pads_per_source.items())
-    n_kits = max(1, min(max_kits, math.ceil(demand)))
-
-    # Split each source's hits evenly over every pad slot that draws on it, in order, so
-    # neighbouring (similar) files share a pad and nothing repeats unless the pool is short.
-    slot_hits, reused, unused = {}, set(), {}
-    for src, n_pads in pads_per_source.items():
-        pool = pools[src]
-        slots = n_kits * n_pads
-        if len(pool) >= slots:
-            base, extra = divmod(len(pool), slots)
-            chunks, pos = [], 0
-            for s in range(slots):
-                size = base + (1 if s < extra else 0)
-                chunks.append(pool[pos:pos + min(size, hits_per_pad)])
-                pos += size
-            left = len(pool) - sum(len(c) for c in chunks)
-            if left:
-                unused[src] = left
-        else:
-            reused.add(src)
-            per = max(1, min(hits_per_pad, len(pool)))
-            chunks = [[pool[(s * per + i) % len(pool)] for i in range(per)] for s in range(slots)]
-        slot_hits[src] = chunks
-
     own = {s for c, s in sources.values() if c == s}
-    # own pads come first so fallback pads know which chunks this kit already plays
-    kits, taken = [], {s: 0 for s in slot_hits}
-    for _ in range(n_kits):
-        kit, borrowed = {}, {}
+    cursor = {s: 0 for s in pools}
+    reused, kits = set(), []
+    while len(kits) < opts.max_kits:
+        k = len(kits) + 1
+        kit = KitPlan("drum", prefixed(genre, "Kit", f"{pack} {k:02d}"), "MPCe Drum Kits", "drum")
+        # a category's own pads draw first; fallback pads borrow afterwards
         for pad in sorted(sources, key=lambda p: (sources[p][0] != sources[p][1], p)):
             cat, src = sources[pad]
-            chunks = slot_hits[src]
+            recipe = lib.pick(rng, src, RECIPE_FALLBACKS.get(src, ()), max_voices=opts.max_voices)
+            if recipe is None:
+                continue
+            n = min(sounds_needed(recipe), 16, len(pools[src]))  # never the same hit twice on a pad
             if cat == src or src not in own:
-                kit[pad] = (cat, src, chunks[taken[src] % len(chunks)])
-                taken[src] += 1
+                hits = _draw(pools[src], cursor, n, reused, src)
             else:
-                # borrow a chunk the category's own pads in this kit aren't playing
-                b = borrowed.get(src, 0)
-                borrowed[src] = b + 1
-                kit[pad] = (cat, src, chunks[(taken[src] + b) % len(chunks)])
+                start = cursor[src] + pad
+                hits = [pools[src][(start + i) % len(pools[src])] for i in range(n)]
+            is_hat = src in ("hat_closed", "hat_open")
+            kit.pads[pad] = PadPlan(CATEGORIES[src][0], CATEGORIES[src][2], recipe, hits,
+                                    mute_group=HAT_MUTE_GROUP if is_hat else None,
+                                    mono=True if is_hat else None)
         kits.append(kit)
-    return kits, reused, unused
+        # stop once most categories have been used up (the rest stay in One Shots)
+        if sum(cursor[s] >= len(pools[s]) for s in own) >= max(1, -(-len(own) * 3 // 5)):
+            break
+    reused = {s for s in reused if cursor[s] > 2 * len(pools[s])}  # each sound used 3+ times
+    return kits, reused
 
+
+def plan_melodic_kits(scan_result, lib, rng, opts, pack, genre):
+    groups = [(r, scan_result.melodic[r]) for r in MELODIC_ORDER if scan_result.melodic[r]]
+    small = [h for r, hs in groups if len(hs) < 8 for h in hs]
+    groups = [(r, hs) for r, hs in groups if len(hs) >= 8]
+    if small:
+        groups.append(("melodic", small))
+    kits = []
+    for role, hits in groups:
+        label = MELODIC_LABELS[role]
+        for k, start in enumerate(range(0, min(len(hits), 64 * opts.max_kits), 64)):
+            chunk = hits[start:start + 64]
+            kit = KitPlan("melodic", prefixed(genre, label, f"{pack} {k + 1:02d}"), "MPCe Melodic Kits",
+                          "chords")
+            npads = min(16, len(chunk))
+            spread = len(chunk) >= npads * 2  # enough sounds for each pad to have its own set
+            for pad in range(npads):
+                recipe = lib.pick(rng, role, MELODIC_RECIPE_FALLBACKS, max_voices=4,
+                                  kit_types=("drum", "chords"), generic_chance=0.1)
+                if recipe is None:
+                    break
+                n = min(recipe["voices"], 4, len(chunk))
+                if spread:
+                    per = max(1, len(chunk) // npads)
+                    idx = [pad * per + (v % per) if v < per else (pad * per + v) % len(chunk)
+                           for v in range(n)]
+                else:  # few sounds: pad i leads with sound i, X/Y blends in its neighbours
+                    idx = [(pad + v) % len(chunk) for v in range(n)]
+                kit.pads[pad] = PadPlan(label, MELODIC_COLOURS[role], recipe, [chunk[i] for i in idx])
+            kits.append(kit)
+    return kits
+
+
+def plan_instrument_kits(scan_result, lib, rng, opts, genre):
+    if opts.instrument_sources == "none":
+        return []
+    cands = [("sub", h) for h in scan_result.melodic["bass"]]
+    # a couple of 808s become tuned 808 instruments; the rest stay drum one-shots
+    cands += [("sub", h) for h in scan_result.hits.get("808", [])[:2]]
+    for h in scan_result.melodic["texture"]:
+        cands.append(("texture", h))
+    if opts.instrument_sources == "all":
+        for r in MELODIC_ORDER:
+            if r not in ("bass", "texture"):
+                cands.extend(("texture", h) for h in scan_result.melodic[r])
+    kits, used_names = [], set()
+    for set_type, hit in cands[:opts.max_instruments]:
+        sets = lib.instrument_sets(set_type) or lib.instrument_sets("sub") or lib.instrument_sets("texture")
+        if not sets:
+            break
+        recipes = rng.choice(sets)
+        minor = hit.key[1] if hit.key else True
+        ladder = MINOR_LADDER if minor else MAJOR_LADDER
+        tuned = any(t != 0 for r in recipes for t in r["coarse_tunes"])
+        base = clean_name(hit.path.stem, 30)
+        if hit.key:
+            name = prefixed(genre, "Sub" if set_type == "sub" else "Pad", base)
+        else:
+            name = prefixed(genre, "Sub" if set_type == "sub" else "Pad", f"{base} {'Cm' if minor else 'C'}")
+        while name in used_names:
+            name += " 2"
+        used_names.add(name)
+        kit = KitPlan("instrument", name, "MPCe Instruments", set_type, key=hit.key)
+        label = "808" if hit.category == "808" else MELODIC_LABELS.get(hit.category, "Inst")
+        for pad, recipe in enumerate(recipes[:16]):
+            kit.pads[pad] = PadPlan(f"{label} {pad + 1}", MELODIC_COLOURS.get(hit.category, 0xFF0060),
+                                    recipe, [hit], extra_tune=0 if tuned else ladder[pad])
+        kits.append(kit)
+    return kits
+
+
+def plan_loop_kits(scan_result, lib, rng, opts, pack, genre):
+    loops = sorted(scan_result.loops, key=lambda h: (h.bpm or 0, h.rel.lower()))
+    whole = lib.by_role.get("loop")
+    sliced = lib.by_role.get("loopslice")
+    if not loops or not (whole or sliced):
+        return []
+    kits, per = [], opts.loop_slices // 4
+    for k in range(0, min(len(loops), opts.max_kits * 4), 4):
+        group = loops[k:k + 4]
+        bpms = sorted({int(h.bpm) for h in group if h.bpm})
+        bpm = bpms[0] if len(bpms) == 1 else None
+        tag = f" {bpms[0]}" if len(bpms) == 1 else (f" {bpms[0]}-{bpms[-1]}" if bpms else "")
+        name = prefixed(genre, "Loop", f"{pack} {k // 4 + 1:02d}{tag}")
+        kit = KitPlan("loop", name, "MPCe Loop Kits", "drum", bpm=bpm)
+        for i, h in enumerate(group):
+            if whole:
+                r = lib.pick(rng, "loop", (), generic_chance=0)
+                kit.pads[i] = PadPlan(f"Loop {i + 1}", LOOP_COLOUR, r, loop=h)
+        for i, h in enumerate(group[:3]):
+            for j in range(4):
+                r = lib.pick(rng, "loopslice", ("keys",), max_voices=per, generic_chance=0)
+                if r is None:
+                    break
+                first = j * per
+                kit.pads[4 + i * 4 + j] = PadPlan(f"Loop {i + 1} Slices {j + 1}", SLICE_COLOURS[i], r,
+                                                  loop=h, loop_slices=list(range(first, first + per)))
+        kits.append(kit)
+    return kits
+
+
+# ------------------------------------------------------------------------------- writing
 
 class _Decoder:
     def __init__(self, trim):
         self.trim = trim
         self.cache = {}
 
-    def get(self, hit):
-        key = str(hit.path)
+    def get(self, hit, trim=None):
+        trim = self.trim if trim is None else trim
+        key = (str(hit.path), trim)
         if key not in self.cache:
             pcm = audio.decode(hit.path)
-            if self.trim:
+            if trim:
                 pcm = audio.trim_silence(pcm)
             if audio.frames_of(pcm) < 32:
                 raise audio.AudioError(f"{hit.rel} is empty after decoding")
@@ -171,27 +342,121 @@ class _Decoder:
         return self.cache[key]
 
 
-def write_manifest(folder, opts, identifier, image_name):
-    desc = opts.description or f"MPCe drum kits built from {opts.title}."
-    xml = ('<?xml version="1.0" encoding="UTF-8"?>\n\n'
-           '<expansion version="2.0.0.0">\n'
-           f"  <identifier>{escape(identifier)}</identifier>\n"
-           f"  <title>{escape(opts.title)}</title>\n"
-           f"  <manufacturer>{escape(opts.manufacturer)}</manufacturer>\n"
-           f"  <version>{normalise_version(opts.version)}</version>\n"
-           "  <type>drum</type>\n"
-           "  <priority>50</priority>\n"
-           f"  <img>{escape(image_name)}</img>\n"
-           f"  <description>{escape(desc)}</description>\n"
-           "  <separator>-</separator>\n"
-           "</expansion>\n")
-    (folder / "Expansion.xml").write_text(xml, encoding="utf-8")
+def _sample_name(kit_short, label, used):
+    base = clean_name(f"{kit_short} {label}", 60)
+    name, i = base, 2
+    while name.lower() in used:
+        name, i = f"{base} {i}", i + 1
+    used.add(name.lower())
+    return name
+
+
+def write_kit(kit, lib, rng, decoder, kits_dir, opts, log):
+    """Write one kit's track file and samples. Returns {pad: first voice pcm} for previews."""
+    data_dir = kits_dir / f"{kit.name}_[TrackData]"
+    data_dir.mkdir(parents=True)
+    short = kit.name.split("-MPCe-", 1)[-1]
+    used, samples, pads, colours, first = set(), [], {}, {}, {}
+    loop_files = {}
+
+    def loop_file(hit):
+        if str(hit.path) not in loop_files:
+            pcm = decoder.get(hit, trim=False)
+            name = _sample_name("", clean_name(hit.path.stem, 50), used)
+            frames = audio.write_loop_wav(data_dir / f"{name}.wav", pcm, opts.loop_slices,
+                                          tempo=hit.bpm, key=_atem_key(hit.key))
+            loop_files[str(hit.path)] = (name, frames, pcm)
+            samples.append((name, hit.bpm, key_text(hit.key)))
+        return loop_files[str(hit.path)]
+
+    shared = {}  # melodic kits: every sound once, in one sliced file, like Akai's chord kits
+    if kit.kind == "melodic":
+        order = []
+        for plan in kit.pads.values():
+            for h in plan.hits:
+                if str(h.path) not in shared:
+                    shared[str(h.path)] = len(order)
+                    order.append(h)
+        pcms = []
+        for h in order:
+            pcms.append(decoder.get(h, trim=False))
+        shared_name = _sample_name(short, kit.pads[min(kit.pads)].label, used)
+        shared_frames = audio.write_sliced_wav(data_dir / f"{shared_name}.wav", pcms,
+                                               key=_atem_key(order[0].key) or ("C", "Chromatic"))
+        samples.append((shared_name, None, key_text(order[0].key)))
+        shared_pcm = dict(zip(shared, pcms))
+
+    for pad, plan in sorted(kit.pads.items()):
+        try:
+            if shared:
+                n = len(shared)
+                refs = [SampleRef(shared_name, shared_frames, shared[str(h.path)] if n > 1 else 129, n)
+                        for h in plan.hits]
+                pads[pad] = fill_recipe(plan.recipe, refs)
+                colours[pad] = plan.colour
+                first[pad] = shared_pcm[str(plan.hits[0].path)]
+                continue
+            if plan.loop is not None:
+                name, frames, pcm = loop_file(plan.loop)
+                if plan.loop_slices is None:
+                    refs = [SampleRef(name, frames, 129, opts.loop_slices)]
+                    tempo = plan.loop.bpm
+                    warp = bool(plan.loop.bpm)
+                    first[pad] = pcm
+                else:
+                    refs = [SampleRef(name, frames, s, opts.loop_slices) for s in plan.loop_slices]
+                    tempo, warp = plan.loop.bpm, False
+                    a = plan.loop_slices[0] * frames // opts.loop_slices
+                    first[pad] = pcm[a * audio.FRAME_BYTES:(a + frames // opts.loop_slices) * audio.FRAME_BYTES]
+                inst = fill_recipe(plan.recipe, refs, tempo=tempo, warp=warp)
+            else:
+                pcms = []
+                for h in plan.hits:
+                    try:
+                        pcms.append(decoder.get(h, trim=None if h.kind == "drum" else False))
+                    except audio.AudioError as e:
+                        log(f"    skipping {h.rel}: {e}")
+                if not pcms:
+                    continue
+                if kit.kind == "instrument" and pad > 0:
+                    name = pads_first_name  # every pad of an instrument kit shares one sample
+                    frames = pads_first_frames
+                else:
+                    name = _sample_name(short, plan.label, used)
+                    frames = audio.write_sliced_wav(data_dir / f"{name}.wav", pcms,
+                                                    key=_atem_key(plan.hits[0].key) or ("C", "Chromatic"))
+                    samples.append((name, None, key_text(plan.hits[0].key)))
+                    if kit.kind == "instrument":
+                        pads_first_name, pads_first_frames = name, frames
+                if len(pcms) == 1:
+                    refs = [SampleRef(name, frames, 129, 0)]
+                else:
+                    refs = [SampleRef(name, frames, i, len(pcms)) for i in range(len(pcms))]
+                inst = fill_recipe(plan.recipe, refs, extra_tune=plan.extra_tune,
+                                   mute_group=plan.mute_group, mono=plan.mono)
+                first[pad] = pcms[0]
+            pads[pad] = inst
+            colours[pad] = plan.colour
+        except audio.AudioError as e:
+            log(f"    pad {pad + 1}: {e}")
+    if not pads:
+        shutil.rmtree(data_dir)
+        return None
+    skeleton = lib.skeleton(rng, kit.skeleton_type)
+    track = build_track(skeleton, kit.name, pads, samples, colours, fx_enabled=opts.fx)
+    save_xtd(kits_dir / f"{kit.name}.xtd", skeleton["header"], track)
+    return first
+
+
+def _atem_key(key):
+    if not key:
+        return None
+    return (key[0], "Natural Minor" if key[1] else "Major")
 
 
 # ------------------------------------------------------------------------------- previews
 
-def _pattern(pads, steps_per_bar=16, bars=2):
-    """(step, pad, gain) events for a short groove using whatever pads the kit has."""
+def _groove(pads, steps_per_bar=16, bars=2):
     ev = []
 
     def add(step, pad, gain=1.0):
@@ -214,22 +479,29 @@ def _pattern(pads, steps_per_bar=16, bars=2):
     add(14 + steps_per_bar, 6, 0.6)
     add(11 + steps_per_bar, 9, 0.6)
     add(0, 12, 0.5)
-    if len({p for _, p, _ in ev}) < 2:  # no groove possible: audition each pad in turn
-        ev = [(i * 2, p, 0.9) for i, p in enumerate(sorted(pads))]
     return ev
 
 
-def render_preview(dest_mp3, pad_hits, bpm):
-    """Mix a 2-bar groove from the first hit of each pad and encode it as MP3."""
-    step = 60.0 / bpm / 4
-    events = _pattern(set(pad_hits))
-    if not events:
+def render_preview(dest_mp3, pad_pcm, kind, bpm):
+    """A short audition: a groove for drum kits, a walk across the pads otherwise."""
+    if not pad_pcm:
         return False
+    step = 60.0 / bpm / 4
     max_len = int(audio.RATE * 1.5)
+    if kind == "drum":
+        events = _groove(set(pad_pcm))
+        if len({p for _, p, _ in events}) < 2:
+            events = [(i * 2, p, 0.9) for i, p in enumerate(sorted(pad_pcm))]
+    elif kind == "loop":
+        first = min(pad_pcm)
+        events, max_len = [(0, first, 0.9)], int(audio.RATE * 6)
+    else:
+        events = [(i * 3, p, 0.8) for i, p in enumerate(sorted(pad_pcm)[:8])]
+        max_len = int(audio.RATE * 1.2)
     last = max(s for s, _, _ in events)
-    total = int((last * step + 1.6) * audio.RATE)
+    total = int((last * step) * audio.RATE) + max_len + audio.RATE // 10
     mix = array("i", bytes(4 * total * 2))
-    samples = {p: audio.s24_to_s16(pcm)[:max_len * 2] for p, pcm in pad_hits.items()}
+    samples = {p: audio.s24_to_s16(pcm[:max_len * audio.FRAME_BYTES]) for p, pcm in pad_pcm.items()}
     for s, pad, gain in events:
         src = samples[pad]
         start = int(s * step * audio.RATE) * 2
@@ -239,24 +511,59 @@ def render_preview(dest_mp3, pad_hits, bpm):
             mix[i] += (src[i - start] * g) >> 10
     out = array("h", (max(-32768, min(32767, v)) for v in mix))
     with tempfile.TemporaryDirectory() as td:
-        wav = Path(td) / "p.wav"
-        import wave
-        with wave.open(str(wav), "wb") as w:
+        wav_path = Path(td) / "p.wav"
+        with wave.open(str(wav_path), "wb") as w:
             w.setnchannels(2)
             w.setsampwidth(2)
             w.setframerate(audio.RATE)
             w.writeframes(out.tobytes())
-        proc = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(wav),
+        proc = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(wav_path),
                                "-codec:a", "libmp3lame", "-b:a", "160k", str(dest_mp3)],
                               capture_output=True)
     return proc.returncode == 0
 
 
-# ---------------------------------------------------------------------------------- build
+# --------------------------------------------------------------------------------- build
 
-def build(pack_dir, scan_result, template: Template, out_dir, opts: Options, force=False, log=print):
+def write_manifest(folder, opts, identifier, image_name):
+    desc = opts.description or f"MPCe kits built from {opts.title}."
+    xml = ('<?xml version="1.0" encoding="UTF-8"?>\n\n'
+           '<expansion version="2.0.0.0">\n'
+           f"  <identifier>{escape(identifier)}</identifier>\n"
+           f"  <title>{escape(opts.title)}</title>\n"
+           f"  <manufacturer>{escape(opts.manufacturer)}</manufacturer>\n"
+           f"  <version>{normalise_version(opts.version)}</version>\n"
+           "  <type>drum</type>\n"
+           "  <priority>50</priority>\n"
+           f"  <img>{escape(image_name)}</img>\n"
+           f"  <description>{escape(desc)}</description>\n"
+           "  <separator>-</separator>\n"
+           "</expansion>\n")
+    (folder / "Expansion.xml").write_text(xml, encoding="utf-8")
+
+
+def plan(scan_result, lib, opts):
+    """All kits for a pack, without writing anything."""
+    pack = clean_name(opts.title, 28)
+    genre = opts.genre if opts.genre is not None else ""
+    genre = clean_name(genre, 20).replace(" ", "") if genre else detect_genre(opts.title)
+    rng = random.Random(opts.seed if opts.seed is not None else (opts.identifier or opts.title))
+    kits, reused = [], set()
+    if "drum" in opts.kit_types:
+        k, reused = plan_drum_kits(scan_result, lib, rng, opts, pack, genre)
+        kits += k
+    if "melodic" in opts.kit_types:
+        kits += plan_melodic_kits(scan_result, lib, rng, opts, pack, genre)
+    if "instrument" in opts.kit_types:
+        kits += plan_instrument_kits(scan_result, lib, rng, opts, genre)
+    if "loop" in opts.kit_types:
+        kits += plan_loop_kits(scan_result, lib, rng, opts, pack, genre)
+    return kits, reused, rng
+
+
+def build(pack_dir, scan_result, lib: Library, out_dir, opts: Options, force=False, log=print):
     pack_dir = Path(pack_dir)
-    pack = clean_name(opts.title)
+    pack = clean_name(opts.title, 28)
     identifier = opts.identifier or default_identifier(opts.manufacturer, opts.title)
     if not make_xpn.is_valid_identifier(identifier):
         raise BuildError(f"identifier {identifier!r} is invalid: it needs at least two dots, "
@@ -264,89 +571,44 @@ def build(pack_dir, scan_result, template: Template, out_dir, opts: Options, for
     if not re.fullmatch(r"[A-Za-z0-9._-]+", identifier):
         raise BuildError("identifier may only use A-Z a-z 0-9 . - _")
     normalise_version(opts.version)
+    opts.identifier = identifier
+
+    kits, reused, rng = plan(scan_result, lib, opts)
+    if not kits:
+        raise BuildError("nothing to build: no drum hits, melodic one-shots or loops found")
 
     out_dir = Path(out_dir).expanduser()
     final = out_dir / identifier
     if final.exists() and not force:
         raise BuildError(f"{final} already exists (use --force to replace it)")
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Build in a staging folder whose last part is already named after the identifier, then
-    # move it into place, so a failed build never leaves a half-written expansion behind.
     staging = out_dir / (identifier + ".partial")
     if staging.exists():
         shutil.rmtree(staging)
     work = staging / identifier
     work.mkdir(parents=True)
 
-    report = BuildReport()
-    kits, report.reused, report.unused = plan_kits(scan_result, opts.hits_per_pad, opts.max_kits)
+    report = BuildReport(reused=reused)
     decoder = _Decoder(opts.trim)
-    kits_dir = work / "MPCe Kits"
-    kits_dir.mkdir()
-
     try:
-        for k, kit in enumerate(kits, 1):
-            kit_name = f"Kit-MPCe-{pack} {k:02d}"
-            data_dir = kits_dir / f"{kit_name}_[TrackData]"
-            data_dir.mkdir()
-            pads, summary, first_hits = {}, {}, {}
-            label_count = {}
-            for pad, (cat, source, hits) in sorted(kit.items()):
-                label = CATEGORIES[source][0]  # name pads for what they hold
-                label_count[label] = label_count.get(label, 0) + 1
-                pcms = []
-                for h in hits:
-                    try:
-                        pcms.append(decoder.get(h))
-                    except audio.AudioError as e:
-                        log(f"  skipping {h.rel}: {e}")
-                if not pcms:
-                    continue
-                dup = sum(1 for p, (_, src, _) in kit.items() if src == source) > 1
-                suffix = f" {LETTERS[label_count[label] - 1]}" if dup else ""
-                sample_name = f"MPCe-{pack} {k:02d} {label}{suffix}"
-                frames = audio.write_sliced_wav(data_dir / f"{sample_name}.wav", pcms)
-                pads[pad] = {
-                    "sample_name": sample_name, "sample_file": f"{sample_name}.wav",
-                    "frames": frames, "num_slices": len(pcms),
-                    "colour": CATEGORIES[source][2],
-                    "mute_group": HAT_MUTE_GROUP if source in ("hat_closed", "hat_open") else 0,
-                    "mono": source in ("hat_closed", "hat_open"),
-                }
-                first_hits[pad] = pcms[0]
-                summary[pad] = (label + suffix, len(pcms), source)
-            if not pads:
-                shutil.rmtree(data_dir)
+        for kit in kits:
+            kits_dir = work / kit.folder
+            kits_dir.mkdir(exist_ok=True)
+            first = write_kit(kit, lib, rng, decoder, kits_dir, opts, log)
+            if first is None:
                 continue
-            track = template.build_kit(kit_name, pads, fx_enabled=opts.fx)
-            save_xtd(kits_dir / f"{kit_name}.xtd", template.header, track)
             if opts.previews:
                 prev = kits_dir / "[Previews]"
                 prev.mkdir(exist_ok=True)
-                render_preview(prev / f"{kit_name}.xtd.mp3", first_hits, opts.preview_bpm)
-            report.kits.append((kit_name, summary))
-            log(f"  {kit_name}: {len(pads)} pads")
+                render_preview(prev / f"{kit.name}.xtd.mp3", first, kit.kind,
+                               kit.bpm or opts.preview_bpm)
+            report.kits.append((kit.folder, kit.name, kit.kind, len(kit.pads)))
+            report.counts[kit.kind] = report.counts.get(kit.kind, 0) + 1
+            log(f"  {kit.folder}/{kit.name}: {len(kit.pads)} pads")
 
         if opts.oneshots:
-            shots = work / "One Shots"
-            names = set()
-            for cat, hits in scan_result.hits.items():
-                if not hits:
-                    continue
-                label, tag, _ = CATEGORIES[cat]
-                d = shots / label
-                d.mkdir(parents=True, exist_ok=True)
-                for h in hits:
-                    base = f"{tag}-{pack}-{clean_name(h.path.stem, 60)}"
-                    name, i = base, 2
-                    while name.lower() in names:
-                        name, i = f"{base} {i}", i + 1
-                    names.add(name.lower())
-                    try:
-                        audio.write_plain_wav(d / f"{name}.wav", audio.decode(h.path))
-                        report.oneshots += 1
-                    except audio.AudioError as e:
-                        log(f"  skipping one-shot {h.rel}: {e}")
+            report.oneshots = _copy_oneshots(scan_result, work / "One Shots", pack, log)
+            report.loops_copied = _copy_loops(scan_result, work / "Loops", pack, log)
 
         image_name = "Expansion.png"
         src = Path(opts.cover).expanduser() if opts.cover else find_pack_image(pack_dir)
@@ -375,11 +637,54 @@ def build(pack_dir, scan_result, template: Template, out_dir, opts: Options, for
         raise
 
 
+def _copy_oneshots(scan_result, root, pack, log):
+    names, count = set(), 0
+    groups = [(CATEGORIES[c][0], CATEGORIES[c][1], hs) for c, hs in scan_result.hits.items()]
+    groups += [(MELODIC_LABELS[r], MELODIC_LABELS[r], hs) for r, hs in scan_result.melodic.items()]
+    for label, tag, hits in groups:
+        if not hits:
+            continue
+        d = root / label
+        d.mkdir(parents=True, exist_ok=True)
+        for h in hits:
+            base = f"{tag}-{pack}-{clean_name(h.path.stem, 60)}"
+            name, i = base, 2
+            while name.lower() in names:
+                name, i = f"{base} {i}", i + 1
+            names.add(name.lower())
+            try:
+                audio.write_plain_wav(d / f"{name}.wav", audio.decode(h.path))
+                count += 1
+            except audio.AudioError as e:
+                log(f"  skipping one-shot {h.rel}: {e}")
+    return count
+
+
+def _copy_loops(scan_result, root, pack, log):
+    if not scan_result.loops:
+        return 0
+    root.mkdir(parents=True, exist_ok=True)
+    names, count = set(), 0
+    for h in scan_result.loops:
+        bpm = f" {int(h.bpm)}" if h.bpm and str(int(h.bpm)) not in h.path.stem else ""
+        base = f"Loop-{pack}-{clean_name(h.path.stem, 60)}{bpm}"
+        name, i = base, 2
+        while name.lower() in names:
+            name, i = f"{base} {i}", i + 1
+        names.add(name.lower())
+        try:
+            pcm = audio.decode(h.path)
+            audio.write_loop_wav(root / f"{name}.wav", pcm, 16, tempo=h.bpm, key=_atem_key(h.key))
+            count += 1
+        except audio.AudioError as e:
+            log(f"  skipping loop {h.rel}: {e}")
+    return count
+
+
 def package_xpn(folder, dest=None):
     folder = Path(folder)
     dest = Path(dest) if dest else folder.parent / (folder.name + ".xpn")
-    rc = make_xpn.main([str(folder), str(dest)])
-    if rc != 0:
+    if make_xpn.main([str(folder), str(dest)]) != 0:
         raise BuildError(".xpn packaging failed")
     return dest
 

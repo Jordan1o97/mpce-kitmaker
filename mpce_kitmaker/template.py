@@ -1,44 +1,19 @@
-"""Read an MPC 3 MPCe drum track (.xtd) and write new kits that copy its MPCe pad setup.
+"""MPC 3 track files (.xtd) and filling MPCe pad recipes with samples.
 
-An MPC 3 track file is gzip( header lines + JSON ). The header is five text lines
-("ACVS", software version, data type, "json", platform) and the JSON's "data" object is the
-track, whose "program" holds 128 pad "instruments", each with its sample "layersv".
-
-An MPCe pad in the template has 8 layers that point at different slices of one sample and a
-non-zero "layerCrossfade", so where the pad is touched picks/blends the layers. This module
-clones such a pad for every new pad and re-points its layers at the new sample's slices.
+An MPC 3 track file is gzip( header lines + JSON ). The header is five text lines ("ACVS",
+software version, data type, "json", platform); the JSON's "data" object is the track and its
+"program" holds 128 pad "instruments", each with sample layers ("layersv").
 """
 
 import copy
 import gzip
 import json
-import os
+from dataclasses import dataclass
 from pathlib import Path
 
 
 class TemplateError(Exception):
     pass
-
-
-DEFAULT_TEMPLATE_DIRS = [Path.home() / "Music" / "MPC" / "templates"]
-
-
-def find_template(explicit=None):
-    if explicit:
-        p = Path(explicit).expanduser()
-        if not p.is_file():
-            raise TemplateError(f"template not found: {p}")
-        return p
-    env = os.environ.get("MPCE_TEMPLATE")
-    if env and Path(env).expanduser().is_file():
-        return Path(env).expanduser()
-    for d in DEFAULT_TEMPLATE_DIRS:
-        found = sorted(d.glob("*.xtd")) if d.is_dir() else []
-        if found:
-            return found[0]
-    raise TemplateError(
-        "no MPCe template found. Save an MPCe drum track from your MPC (or use one from an "
-        "MPCe expansion you own) and put the .xtd in ~/Music/MPC/templates/, or pass --template.")
 
 
 def load_xtd(path):
@@ -55,160 +30,113 @@ def load_xtd(path):
 
 
 def save_xtd(path, header, obj):
+    if isinstance(header, str):
+        header = header.encode("utf-8")
     body = json.dumps(obj, indent=4, ensure_ascii=False).encode("utf-8")
     Path(path).write_bytes(gzip.compress(header + body, compresslevel=9, mtime=0))
 
 
-def _has_sample(inst):
-    return any(l.get("sampleName") for l in inst.get("layersv", []))
+@dataclass
+class SampleRef:
+    """Where a recipe voice gets its sound: a WAV in the kit's _[TrackData] folder."""
+    name: str          # sample (pool) name = file name without .wav
+    frames: int        # length of the whole file
+    slice_index: int   # 129 = the whole file, otherwise a slice stored in the file
+    num_slices: int = 0
 
 
-def _is_mpce_pad(inst):
-    layers = inst.get("layersv", [])
-    return (inst.get("layerCrossfade", 0) != 0 and len(layers) >= 4
-            and all(l.get("sampleName") and l.get("sliceIndex", 128) < 128 for l in layers))
-
-
-class Template:
-    def __init__(self, path, archetype_pad=None):
-        self.path = Path(path)
-        self.header, self.obj = load_xtd(path)
-        data = self.obj.get("data", {})
-        prog = data.get("program", {})
-        if prog.get("type") != 0 or "drum" not in prog:
-            raise TemplateError(f"{path}: the track's program is not a drum program")
-        self.instruments = prog["drum"]["instruments"]
-        self.track_name = data.get("name", "")
-
-        if archetype_pad is not None:
-            if not (0 <= archetype_pad < len(self.instruments)):
-                raise TemplateError(f"--archetype-pad must be 0-{len(self.instruments) - 1}")
-            self.archetype_index = archetype_pad
+def fill_recipe(recipe, refs, extra_tune=0, tempo=None, warp=None, mute_group=None, mono=None):
+    """A ready pad: the recipe's instrument with each layer pointed at its voice's sample."""
+    inst = copy.deepcopy(recipe["instrument"])
+    layers = inst["layersv"]
+    rr = round_robin(recipe)
+    use_rr = rr > 1 and len(refs) >= recipe["voices"] * rr and all(r.slice_index < 128 for r in refs)
+    for layer_idx, voice in recipe["slots"]:
+        if layer_idx >= len(layers):
+            continue
+        ref = refs[voice * rr] if use_rr else refs[voice % len(refs)]
+        l = layers[layer_idx]
+        if use_rr:
+            l["sliceIncrement"], l["sliceCycleLength"] = 1, rr
         else:
-            self.archetype_index = self._pick_archetype()
-        self.archetype = self.instruments[self.archetype_index]
-        if not _has_sample(self.archetype):
-            raise TemplateError(f"template pad {self.archetype_index} has no layers to copy")
+            l["sliceIncrement"], l["sliceCycleLength"] = 0, 1
+        l["active"] = True
+        l["sampleName"] = ref.name
+        l["sampleFile"] = ref.name + ".wav"
+        l["sliceIndex"] = ref.slice_index
+        l["sampleStart"] = 0
+        l["sampleEnd"] = 0
+        si = l.get("sliceInfo")
+        if isinstance(si, dict):
+            si["Start"] = 0
+            si["End"] = max(0, ref.frames - 1)
+            si["LoopStart"] = 0
+        if extra_tune:
+            l["coarseTune"] = max(-36, min(36, l.get("coarseTune", 0) + extra_tune))
+            l["pitch"] = l["coarseTune"] + l.get("fineTune", 0) / 100.0
+    if tempo is not None:
+        inst["tempo"] = float(tempo)
+    if warp is not None:
+        inst["warpEnable"] = bool(warp)
+        if not warp and tempo is None:
+            inst["bpmLock"] = False  # unknown tempo: play the loop as recorded
+    if mute_group is not None:
+        inst["whichMuteGroup"] = mute_group
+    if mono is not None:
+        inst["monophonic"] = bool(mono)
+    return inst
 
-        empties = [i for i, inst in enumerate(self.instruments) if not _has_sample(inst)]
-        if not empties:
-            raise TemplateError("template has no empty pad to use for unused pads")
-        self.empty = self.instruments[empties[-1]]
-        if not data.get("samples"):
-            raise TemplateError("template track has no sample list")
-        self.sample_entry = data["samples"][0]
 
-    def _pick_archetype(self):
-        """Prefer a neutral MPCe pad: crossfade on, all layers full velocity, polyphonic."""
-        candidates = [(i, inst) for i, inst in enumerate(self.instruments) if _is_mpce_pad(inst)]
-        if not candidates:
-            raise TemplateError(
-                "the template has no MPCe pad (a pad whose layers crossfade by position). "
-                "Use a track saved from an MPCe kit.")
+def round_robin(recipe):
+    """How many hits a recipe's layers cycle through on repeated hits (1 = no round robin)."""
+    return max([l.get("sliceCycleLength", 1) or 1 for l in recipe["instrument"]["layersv"]] + [1])
 
-        def score(item):
-            i, inst = item
-            full_vel = all(l["velocityStart"] == 0 and l["velocityEnd"] == 127
-                           for l in inst["layersv"])
-            return (not full_vel, inst.get("monophonic", False), inst.get("layerCrossfade") != 1,
-                    inst.get("whichMuteGroup", 0) != 0, -len(inst["layersv"]), i)
 
-        return min(candidates, key=score)[0]
+def sounds_needed(recipe):
+    return recipe["voices"] * round_robin(recipe)
 
-    def describe(self):
-        rows = []
-        for i, inst in enumerate(self.instruments):
-            if not _has_sample(inst):
-                continue
-            names = sorted({l["sampleName"] for l in inst["layersv"] if l.get("sampleName")})
-            rows.append((i, names, inst.get("layerCrossfade"), inst.get("zonePlayTime"),
-                         len(inst["layersv"]), inst.get("whichMuteGroup"),
-                         inst.get("monophonic")))
-        return rows
 
-    # ------------------------------------------------------------------ kit building
+def build_track(skeleton, kit_name, pads, samples, colours=None, fx_enabled=True):
+    """A complete track from a library skeleton.
 
-    def build_kit(self, kit_name, pads, fx_enabled=False):
-        """Return a new track object.
+    pads: {pad_index: filled instrument}; samples: [(name, tempo, key_text)];
+    colours: {pad_index: 0xRRGGBB}.
+    """
+    obj = copy.deepcopy(skeleton["track"])
+    data = obj["data"]
+    prog = data["program"]
+    old_names = {data.get("name", ""), prog.get("name", "")} | set(_values_for_key(obj, "track"))
+    _rename_track_refs(obj, old_names, kit_name)
+    data["name"] = kit_name
+    prog["name"] = kit_name
 
-        pads: dict pad_index -> dict(sample_name, sample_file, frames, num_slices,
-              colour, mute_group, mono)
-        """
-        obj = copy.deepcopy(self.obj)
-        data = obj["data"]
-        prog = data["program"]
-        # Q-link targets and clip names carry the track's (sometimes stale) name.
-        old_names = {self.track_name, prog.get("name", "")} | set(_values_for_key(obj, "track"))
-        _rename_track_refs(obj, old_names, kit_name)
-        data["name"] = kit_name
-        prog["name"] = kit_name
+    entries = []
+    for name, tempo, key in samples:
+        e = copy.deepcopy(skeleton["sample_entry"])
+        e["name"] = name
+        e["path"] = name + ".wav"
+        md = e.setdefault("metadata", {})
+        md["tempo"] = float(tempo or 0.0)
+        md["rootNote"] = 60
+        md["tune"] = 0.0
+        md["key"] = key or "C Chromatic"
+        entries.append(e)
+    data["samples"] = entries
 
-        # samples list (one entry per pad WAV)
-        samples = []
-        for p in sorted(pads):
-            e = copy.deepcopy(self.sample_entry)
-            e["name"] = pads[p]["sample_name"]
-            e["path"] = pads[p]["sample_file"]
-            md = e.setdefault("metadata", {})
-            md["tempo"] = 0.0
-            md["rootNote"] = 60
-            md["tune"] = 0.0
-            md["key"] = "C Chromatic"
-            samples.append(e)
-        data["samples"] = samples
+    n = skeleton["instrument_count"]
+    instruments = [copy.deepcopy(skeleton["empty_instrument"]) for _ in range(n)]
+    for p, inst in pads.items():
+        instruments[p] = inst
+    prog["drum"]["instruments"] = instruments
 
-        instruments = prog["drum"]["instruments"]
-        for i in range(len(instruments)):
-            instruments[i] = copy.deepcopy(self.empty)
-        colours = prog.get("programPads", {}).get("pads", {})
-        for i in range(len(instruments)):
-            if f"value{i}" in colours:
-                colours[f"value{i}"] = 0x202020
-
-        for p, spec in pads.items():
-            inst = copy.deepcopy(self.archetype)
-            inst["whichMuteGroup"] = spec.get("mute_group", 0)
-            inst["monophonic"] = bool(spec.get("mono", False))
-            self._fill_layers(inst, spec)
-            instruments[p] = inst
-            if f"value{p}" in colours:
-                colours[f"value{p}"] = spec["colour"]
-
+    pad_colours = prog.get("programPads", {}).get("pads", {})
+    for i in range(n):
+        if f"value{i}" in pad_colours:
+            pad_colours[f"value{i}"] = (colours or {}).get(i, 0x202020)
+    if not fx_enabled:
         for effect in prog.get("mixable", {}).get("inserts", {}).get("effects", []):
-            effect["enable"] = bool(fx_enabled)
-        return obj
-
-    def _fill_layers(self, inst, spec):
-        layers = inst["layersv"]
-        n_layers = len(layers)
-        n = spec["num_slices"]
-        frames = spec["frames"]
-        per = max(1, n // n_layers)  # hits per position: >1 means round robin
-        for j, layer in enumerate(layers):
-            if n >= n_layers:
-                base, cycle = j * per, per
-            else:
-                base, cycle = j % n, 1
-            layer["active"] = True
-            layer["mute"] = False
-            layer["velocityStart"] = 0
-            layer["velocityEnd"] = 127
-            vol = layer.get("volume")
-            if isinstance(vol, dict):
-                vol["gainCoefficient"] = 1.0
-                vol["controlValue"] = 1.0
-            layer["sampleName"] = spec["sample_name"]
-            layer["sampleFile"] = spec["sample_file"]
-            layer["sliceIndex"] = base
-            layer["sliceIncrement"] = 1 if cycle > 1 else 0
-            layer["sliceCycleLength"] = cycle
-            layer["sampleStart"] = 0
-            layer["sampleEnd"] = 0
-            si = layer.get("sliceInfo")
-            if isinstance(si, dict):
-                si["Start"] = 0
-                si["End"] = max(0, frames - 1)
-                si["LoopStart"] = 0
+            effect["enable"] = False
+    return obj
 
 
 def _values_for_key(node, key):

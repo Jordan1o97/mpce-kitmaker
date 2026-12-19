@@ -1,7 +1,7 @@
 """End-to-end smoke test: synthesise a tiny pack, build it, check the result.
 
-Needs ffmpeg and an MPCe template (.xtd) in ~/Music/MPC/templates or $MPCE_TEMPLATE;
-skips otherwise. Run:  python3 -m unittest discover -s tests
+Needs ffmpeg and a recipe library (run `mpce-kitmaker learn` first, or keep MPCe kits in
+~/Music/MPC/packs or ~/Music/MPC/templates); skips otherwise. Run:  python3 -m unittest discover -s tests
 """
 
 import math
@@ -15,9 +15,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from mpce_kitmaker.build import Options, build, plan_kits  # noqa: E402
-from mpce_kitmaker.scan import classify_words, scan, tokens  # noqa: E402
-from mpce_kitmaker.template import Template, TemplateError, find_template, load_xtd  # noqa: E402
+from mpce_kitmaker import library  # noqa: E402
+from mpce_kitmaker.build import Options, build, plan  # noqa: E402
+from mpce_kitmaker.scan import classify_words, detect_bpm, detect_key, melodic_role, scan, tokens  # noqa: E402
+from mpce_kitmaker.template import load_xtd  # noqa: E402
 from mpce_kitmaker.vendor import make_xpn  # noqa: E402
 
 
@@ -42,6 +43,16 @@ class ClassifyTest(unittest.TestCase):
         for name, cat in cases.items():
             self.assertEqual(classify_words(tokens(name)), cat, name)
 
+    def test_melodic_and_keys(self):
+        self.assertEqual(melodic_role(tokens("Rhodes Chord 3")), "keys")
+        self.assertEqual(melodic_role(tokens("Ambient Pad Bbm")), "texture")
+        self.assertEqual(melodic_role(tokens("Reese Bass C")), "bass")
+        self.assertEqual(detect_key("Pad Bbm"), ("A#", True))
+        self.assertEqual(detect_key("Keys_F#_min"), ("F#", True))
+        self.assertEqual(detect_key("Snare A"), None)
+        self.assertEqual(detect_bpm("Drum Loop 90bpm"), 90.0)
+        self.assertEqual(detect_bpm("Loop_128_Am"), 128.0)
+
 
 class BuildTest(unittest.TestCase):
     @classmethod
@@ -49,43 +60,64 @@ class BuildTest(unittest.TestCase):
         if shutil.which("ffmpeg") is None:
             raise unittest.SkipTest("ffmpeg not installed")
         try:
-            cls.template = Template(find_template())
-        except TemplateError as e:
-            raise unittest.SkipTest(str(e))
+            cls.lib = library.load()
+        except library.LibraryError:
+            try:
+                cls.lib = library.Library(library.learn(library.DEFAULT_SOURCES, log=lambda *_: None))
+            except library.LibraryError as e:
+                raise unittest.SkipTest(str(e))
 
     def test_build(self):
         with tempfile.TemporaryDirectory() as td:
             pack = Path(td) / "Pack"
-            for sub, name, n, f in [("Kicks", "Kick", 10, 60), ("Snares", "Snare", 5, 200),
-                                    ("Hats", "HiHat", 6, 6000), ("Loops", "Beat 90bpm", 1, 100)]:
+            for sub, name, n, f, secs in [("Kicks", "Kick", 10, 60, 0.2), ("Snares", "Snare", 5, 200, 0.2),
+                                          ("Hats", "HiHat", 6, 6000, 0.2), ("Keys", "Piano Chord", 6, 262, 1.0),
+                                          ("Bass", "Sub Bass Cm", 1, 55, 1.0),
+                                          ("Loops", "Beat 90bpm", 2, 100, 2.0)]:
                 (pack / sub).mkdir(parents=True)
                 for i in range(n):
-                    tone(pack / sub / f"{name} {i + 1}.wav", f + i * 3)
+                    tone(pack / sub / f"{name} {i + 1}.wav", f + i * 3, secs)
             result = scan(pack)
             self.assertEqual(len(result.hits["kick"]), 10)
-            self.assertEqual(len(result.skipped), 1)  # the loop
-            kits, _, _ = plan_kits(result, 8, 24)
-            self.assertEqual(len(kits), 1)
+            self.assertEqual(len(result.melodic["keys"]), 6)
+            self.assertEqual(len(result.melodic["bass"]), 1)
+            self.assertEqual(len(result.loops), 2)
 
-            out = Path(td) / "out"
-            report = build(pack, result, self.template, out,
-                           Options(title="Smoke Test", manufacturer="Test"), log=lambda *_: None)
+            opts = Options(title="Smoke Test", manufacturer="Test", previews=False)
+            kits, _, _ = plan(result, self.lib, opts)
+            kinds = {k.kind for k in kits}
+            self.assertIn("drum", kinds)
+            self.assertIn("melodic", kinds)
+
+            report = build(pack, result, self.lib, Path(td) / "out", opts, log=lambda *_: None)
             folder = report.folder
             self.assertEqual(folder.name, "personal.test.smoketest")
             errors, warnings, _ = make_xpn.check(str(folder))
             self.assertEqual(errors, [])
             self.assertEqual(warnings, [])
 
-            xtd = folder / "MPCe Kits" / "Kit-MPCe-Smoke Test 01.xtd"
-            _, obj = load_xtd(xtd)
-            data = obj["data"]
-            pads = data["program"]["drum"]["instruments"]
-            kick = pads[0]
-            self.assertNotEqual(kick["layerCrossfade"], 0)
-            self.assertEqual(len({l["sliceIndex"] for l in kick["layersv"]}), 5)
-            data_dir = xtd.parent / "Kit-MPCe-Smoke Test 01_[TrackData]"
-            for s in data["samples"]:
-                self.assertTrue((data_dir / s["path"]).is_file(), s["path"])
+            xtds = sorted(folder.glob("*/*.xtd"))
+            self.assertEqual(len(xtds), len(report.kits))
+            for xtd in xtds:
+                _, obj = load_xtd(xtd)
+                data = obj["data"]
+                names = {s["name"] for s in data["samples"]}
+                used = [i for i in data["program"]["drum"]["instruments"]
+                        if any(l["sampleName"] for l in i["layersv"])]
+                self.assertTrue(used, xtd.name)
+                for inst in used:
+                    for layer in inst["layersv"]:
+                        if layer["sampleName"]:
+                            self.assertIn(layer["sampleName"], names)
+                            self.assertTrue((xtd.parent / f"{xtd.stem}_[TrackData]" /
+                                             layer["sampleFile"]).is_file())
+
+            _, obj = load_xtd(folder / "MPCe Drum Kits" / "Kit-MPCe-Smoke Test 01.xtd")
+            kick = obj["data"]["program"]["drum"]["instruments"][0]
+            self.assertTrue(any(m.get("link.source") in (29, 30, 31, 41, 42, 43) for m in kick["modLinks"])
+                            or kick.get("articulationUseXY"))
+            self.assertTrue((folder / "One Shots" / "Kick").is_dir())
+            self.assertTrue((folder / "Loops").is_dir())
 
 
 if __name__ == "__main__":

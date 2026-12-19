@@ -153,27 +153,49 @@ def _smpl(root, default):
     return _chunk(b"smpl", hdr + akai)
 
 
-def write_sliced_wav(path, hits, key=("C", "Chromatic"), root=60):
-    """Join raw PCM hits into one WAV whose slices are the individual hits.
+def _meta(tempo):
+    return _chunk(b"meta", struct.pack("<I", int(round(tempo * 1000))))
 
-    Returns the total frame count. Layout mirrors MPC's own files: the sample region ends at
-    frames-1 and the last slice ends at frames.
-    """
-    slices, pos = [], 0
-    for pcm in hits:
-        n = frames_of(pcm)
-        slices.append(make_slice(pos, pos + n))
-        pos += n
-    total = pos
+
+def _write(path, data, slices, key, root, tempo):
+    total = frames_of(data)
     default = make_slice(0, max(0, total - 1), 0)
     fmt = struct.pack("<HHIIHH", 1, CHANNELS, RATE, RATE * FRAME_BYTES, FRAME_BYTES,
                       BYTES_PER_SAMPLE * 8)
-    data = b"".join(hits)
-    body = (b"WAVE" + _chunk(b"fmt ", fmt) + _atem(default, slices, key) + _slic(slices)
-            + _smpl(root, default) + _chunk(b"data", data))
+    body = b"WAVE" + _chunk(b"fmt ", fmt) + _atem(default, slices, key)
+    if slices:
+        body += _slic(slices)
+    body += _smpl(root, default)
+    if tempo:
+        body += _meta(tempo)
+    body += _chunk(b"data", data)
     with open(path, "wb") as f:
         f.write(b"RIFF" + struct.pack("<I", len(body)) + body)
     return total
+
+
+def write_sliced_wav(path, hits, key=("C", "Chromatic"), root=60, tempo=None):
+    """Join raw PCM hits into one WAV whose slices are the individual hits.
+
+    With a single hit no slices are written (the pad plays the whole file). Layout mirrors
+    MPC's own files: the sample region ends at frames-1 and the last slice ends at frames.
+    Returns the total frame count.
+    """
+    slices, pos = [], 0
+    if len(hits) > 1:
+        for pcm in hits:
+            n = frames_of(pcm)
+            slices.append(make_slice(pos, pos + n))
+            pos += n
+    return _write(path, b"".join(hits), slices, key, root, tempo)
+
+
+def write_loop_wav(path, pcm, num_slices, tempo=None, key=None, root=60):
+    """A loop chopped into equal slices (beats/steps when the loop is whole bars)."""
+    total = frames_of(pcm)
+    bounds = [round(i * total / num_slices) for i in range(num_slices + 1)]
+    slices = [make_slice(bounds[i], bounds[i + 1]) for i in range(num_slices)]
+    return _write(path, pcm, slices, key, root, tempo)
 
 
 def write_plain_wav(path, pcm):
