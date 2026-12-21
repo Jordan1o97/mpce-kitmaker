@@ -83,6 +83,7 @@ class Options:
     skip: tuple = ()     # kit types to leave out
     max_loop_kits: int = 64
     chop: bool = True    # cut extra drum hits out of the pack's drum loops
+    drums: str = "auto"  # auto | full | light: light = melodic/perc presets + one drum kit
     loop_slices: int = 16
     fx: bool = True
     oneshots: bool = True
@@ -117,6 +118,8 @@ class KitPlan:
     key: tuple = None
     bpm: float = None
     main_loop: object = None
+    drum_kit: bool = False   # the drums & perc kit of a drum-light pack
+    light: bool = False      # a drum-light preset (percussion on pads 0-2, no drums)
 
 
 @dataclass
@@ -131,6 +134,8 @@ class BuildReport:
     errors: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    drum_light: bool = False
+    recommendations: list = field(default_factory=list)
 
 
 # ------------------------------------------------------------------------------- naming
@@ -422,11 +427,66 @@ def _with_fx(h, fx):
     return replace(h, fx=fx, name=f"{h.name} {fx}")
 
 
+# A pack needs real drum one-shots to fill rows 1-2 of every preset. Without enough of them
+# the presets repeat the same few kicks and snares, so drum-light packs get presets built from
+# melodic sounds and percussion instead, plus one kit holding all the drums and percussion.
+CORE_DRUMS = ("kick", "snare", "clap", "hat_closed", "hat_open", "cymbal", "808")
+PERC_CATS = ("perc", "shaker", "rim", "tom", "fx")
+LIGHT_MIN_DRUMS = 24      # fewer real drum one-shots than this = drum-light
+LIGHT_MIN_EACH = 4        # ... or fewer than this many kicks, snares/claps or hats
+
+
+def drum_stock(scan_result):
+    """(is_light, counts, reason) for the pack's own drum one-shots (chops not counted)."""
+    n = {c: len(scan_result.hits.get(c, [])) for c in CORE_DRUMS}
+    total = sum(n.values())
+    snares = n["snare"] + n["clap"]
+    hats = n["hat_closed"] + n["hat_open"]
+    short = [name for name, v in (("kicks", n["kick"]), ("snares/claps", snares), ("hats", hats))
+             if v < LIGHT_MIN_EACH]
+    light = total < LIGHT_MIN_DRUMS or bool(short)
+    reason = (f"{total} drum one-shots (kick {n['kick']}, snare/clap {snares}, hats {hats})"
+              + (f"; too few {', '.join(short)}" if short else ""))
+    return light, n, reason
+
+
+def is_drum_light(scan_result, opts):
+    if opts.drums == "light":
+        return True
+    if opts.drums == "full":
+        return False
+    return drum_stock(scan_result)[0]
+
+
+# drum-light presets: row 1 percussion + bass, row 2 one-shots, row 3 one-shots & vocals, row 4 loops
+LIGHT_PERC_PADS = [
+    (0, ["perc", "shaker"], ["rim", "tom", "fx"]), (1, ["rim", "tom", "shaker", "perc"], ["perc", "fx"]),
+    (2, ["fx", "perc", "shaker"], ["rim", "tom"]), (3, ["@bass"], ["808"]),
+]
+# the one drum kit of a drum-light pack: every drum and percussion type, real one-shots first
+DRUM_KIT_PADS = [
+    (0, ["kick"], ["808"]), (1, ["snare"], ["clap", "rim"]), (2, ["hat_closed", "shaker"], ["hat_open", "perc"]),
+    (3, ["808"], ["@bass", "kick"]), (4, ["kick"], ["808"]), (5, ["clap", "snare"], ["rim"]),
+    (6, ["hat_open", "cymbal"], ["hat_closed", "shaker", "perc"]), (7, ["rim"], ["snare", "perc"]),
+    (8, ["perc"], ["shaker"]), (9, ["shaker", "perc"], ["rim"]), (10, ["tom"], ["perc"]),
+    (11, ["tom", "perc"], ["rim"]), (12, ["fx"], ["perc"]), (13, ["cymbal"], ["hat_open", "fx"]),
+    (14, ["perc"], ["shaker", "rim"]), (15, ["fx", "perc"], ["tom"]),
+]
+
+
 def plan_preset_kits(scan_result, lib, rng, opts, pack, genre):
     chops = getattr(scan_result, "chops", {})
-    pools = {}
+    light = is_drum_light(scan_result, opts)
+    pools, kit_pools = {}, {}
     for c in CATEGORIES:
-        hs = list(scan_result.hits.get(c, [])) + list(chops.get(c, []))
+        own, cut = list(scan_result.hits.get(c, [])), list(chops.get(c, []))
+        rng.shuffle(own)
+        rng.shuffle(cut)
+        if own or cut:
+            kit_pools[c] = own + cut          # drum kit: the pack's own one-shots first
+        if light and c not in PERC_CATS:
+            continue                          # drum-light presets leave the drums out
+        hs = own + cut
         rng.shuffle(hs)
         if hs:
             pools[c] = hs
@@ -436,17 +496,19 @@ def plan_preset_kits(scan_result, lib, rng, opts, pack, genre):
     themes = _song_themes(scan_result)
     n_drums = sum(len(v) for v in pools.values())
     n_mel = sum(len(v) for v in mel.values())
-    if not (n_drums or n_mel or themes):
+    if not (n_drums or n_mel or themes or kit_pools):
         return []
-    n = max(1, len(themes), -(-n_drums // 16), -(-n_mel // 8))
+    n = max(1, len(themes), -(-n_drums // 16), -(-n_mel // (12 if light else 8)))
     n = min(n, max(opts.max_kits, min(len(themes), 64)))
     cursor, reused = {}, set()
     kits, names = [], set()
 
+    active = {"pools": pools}
+
     def pool_for(cat):
         if cat.startswith("@"):
             return mel.get(cat[1:])
-        return pools.get(cat)
+        return active["pools"].get(cat)
 
     def draw(src, count):
         pool = pool_for(src)
@@ -479,18 +541,43 @@ def plan_preset_kits(scan_result, lib, rng, opts, pack, genre):
 
     def sound_pad(kit, pad, role, key):
         pool = mel[role]
-        keyed = [h for h in pool if _same_key(h.key, key)] or pool
+        used = {x.path for p in kit.pads.values() for x in (p.hits or []) if x is not None}
+        keyed = [h for h in pool if _same_key(h.key, key)]
+        # in key and not yet on this kit, then anything not yet on it, then repeats
+        choices = ([h for h in keyed if h.path not in used] or [h for h in pool if h.path not in used]
+                   or keyed or pool)
         cursor.setdefault("@" + role, 0)
-        h = keyed[cursor["@" + role] % len(keyed)]
+        h = choices[cursor["@" + role] % len(choices)]
         cursor["@" + role] += 1
         recipe = _xy4_recipe(lib, rng, "vocal" if role == "vocal" else role, MELODIC_RECIPE_FALLBACKS)
         if recipe is None:
             return
         fx_a, fx_b = rng.sample(audio.MELODIC_FX, 2)
-        alt = next((x for x in keyed if x is not h), None)
+        alt = next((x for x in choices if x is not h), None)
         bottom_right = alt if (alt is not None and rng.random() < 0.5) else _with_fx(h, rng.choice(["Down", "Up", "Dark"]))
         kit.pads[pad] = PadPlan(MELODIC_LABELS[role], lib.colour(role), recipe,
                                 _quad_hits(recipe, h, bottom_right, _with_fx(h, fx_a), _with_fx(h, fx_b)))
+
+    def fill_drum_rows(kit, layout, k):
+        for pad, rotation, fallbacks in layout:
+            options = [c for c in rotation if pool_for(c)]
+            if options:
+                cat = options[k % len(options)]
+                drum_pad(kit, pad, cat, [c for c in options if c != cat] + fallbacks)
+            else:
+                drum_pad(kit, pad, rotation[0], fallbacks)
+
+    if light and kit_pools:
+        # the pack's one drum kit: all its drums and percussion, two per pad + fx corners
+        active["pools"] = kit_pools
+        kit = KitPlan("preset", prefixed(genre, "Kit", f"{pack} Drums & Perc"), "MPCe Kits", "drum")
+        kit.drum_kit = True
+        fill_drum_rows(kit, DRUM_KIT_PADS, 0)
+        if kit.pads:
+            names.add(kit.name)
+            kits.append(kit)
+        active["pools"] = pools
+        cursor.clear()
 
     for k in range(n):
         theme = themes[k % len(themes)] if themes else None
@@ -499,21 +586,26 @@ def plan_preset_kits(scan_result, lib, rng, opts, pack, genre):
         tag = " ".join(x for x in (str(bpm) if bpm else "", key_short(key)) if x)
         base = f"{pack} {k + 1:02d}" + (f" {tag}" if tag else "")
         kit = KitPlan("preset", prefixed(genre, "Kit", base), "MPCe Kits", "drum",
-                      key=key, bpm=float(bpm) if bpm else None)
+                      key=key, bpm=float(bpm) if bpm else None, light=light)
 
-        for pad, rotation, fallbacks in PRESET_DRUM_PADS:          # rows 1-2
-            options = [c for c in rotation if pool_for(c)]
-            if options:
-                cat = options[k % len(options)]
-                drum_pad(kit, pad, cat, [c for c in options if c != cat] + fallbacks)
-            else:
-                drum_pad(kit, pad, rotation[0], fallbacks)
-
-        # row 3: one-shots and vocals, in the song's key when possible
         fams = [r for r in MELODIC_ROW_ORDER if mel.get(r) and r != "bass"]
         rng.shuffle(fams)
+        if light:
+            fill_drum_rows(kit, LIGHT_PERC_PADS, k)                  # row 1: percussion + bass
+            row2 = (fams[2:] + fams[:2]) * 4 if fams else []          # row 2: one-shots
+            for slot, role in enumerate(row2[:4]):
+                sound_pad(kit, 4 + slot, role, key)
+            if not row2 and mel.get("vocal"):
+                for slot in range(4):
+                    sound_pad(kit, 4 + slot, "vocal", key)
+        else:
+            fill_drum_rows(kit, PRESET_DRUM_PADS, k)                 # rows 1-2
+
+        # row 3: one-shots and vocals, in the song's key when possible
         row3 = []
-        if mel.get("vocal"):
+        if light and mel.get("vocal"):
+            row3 = ["vocal", "vocal", "vocal", fams[k % len(fams)] if fams else "vocal"]
+        elif mel.get("vocal"):
             row3 = fams[:2] + ["vocal"] * (4 - len(fams[:2]))
             if len(row3) > 2 and len(fams) > 2:
                 row3[2] = fams[2]
@@ -804,7 +896,14 @@ def _encode_mp3(dest_mp3, samples16):
     return proc.returncode == 0
 
 
-def render_preset_preview(dest_mp3, pad_pcm, bpm, max_seconds=12.0):
+PRESET_BEAT = [(0, 0, 0.8), (7, 0, 0.55), (10, 0, 0.7), (4, 1, 0.65), (12, 1, 0.65)] + \
+              [(s, 2, 0.32 if s % 4 else 0.4) for s in range(0, 16, 2)]
+# drum-light presets: a light percussion groove from pads A01-A03 under the loop
+PERC_BEAT = [(0, 0, 0.55), (3, 0, 0.35), (8, 0, 0.5), (11, 0, 0.35), (4, 1, 0.45), (12, 1, 0.45),
+             (14, 2, 0.35), (6, 2, 0.25)]
+
+
+def render_preset_preview(dest_mp3, pad_pcm, bpm, max_seconds=12.0, pattern=None):
     """The preset's main loop (pad A13) with a simple beat from its kick, snare and hat pads."""
     loop = audio.s24_to_s16(pad_pcm[12])
     bar = 60.0 / bpm * 4
@@ -817,8 +916,7 @@ def render_preset_preview(dest_mp3, pad_pcm, bpm, max_seconds=12.0):
     step = bar / 16
     hits = {p: audio.s24_to_s16(pad_pcm[p][:int(0.6 * audio.RATE) * audio.FRAME_BYTES])
             for p in (0, 1, 2) if p in pad_pcm}
-    pattern = [(0, 0, 0.8), (7, 0, 0.55), (10, 0, 0.7), (4, 1, 0.65), (12, 1, 0.65)] + \
-              [(s, 2, 0.32 if s % 4 else 0.4) for s in range(0, 16, 2)]
+    pattern = pattern or PRESET_BEAT
     for b in range(bars):
         for s16, pad, gain in pattern:
             src = hits.get(pad)
@@ -958,6 +1056,15 @@ def build(pack_dir, scan_result, lib: Library, out_dir, opts: Options, force=Fal
     work.mkdir(parents=True)
 
     report = BuildReport(reused=reused)
+    light, _, why = drum_stock(scan_result)
+    report.drum_light = is_drum_light(scan_result, opts)
+    if light:
+        report.recommendations.append(
+            f"Drum-light pack: {why}. Full drum presets need at least {LIGHT_MIN_DRUMS} drum "
+            f"one-shots with {LIGHT_MIN_EACH}+ kicks, snares/claps and hats. "
+            + ("Built melodic & percussion presets plus one Drums & Perc kit."
+               if report.drum_light else "Built full drum presets anyway (--drums full).")
+            + " Recommended: pair it with a drum pack for full kits.")
     decoder = _Decoder(opts.trim)
     try:
         for kit in kits:
@@ -970,7 +1077,8 @@ def build(pack_dir, scan_result, lib: Library, out_dir, opts: Options, force=Fal
                 prev = kits_dir / "[Previews]"
                 prev.mkdir(exist_ok=True)
                 if kit.kind == "preset" and 12 in first and kit.bpm:
-                    render_preset_preview(prev / f"{kit.name}.xtd.mp3", first, kit.bpm)
+                    render_preset_preview(prev / f"{kit.name}.xtd.mp3", first, kit.bpm,
+                                          pattern=PERC_BEAT if kit.light else None)
                 else:
                     render_preview(prev / f"{kit.name}.xtd.mp3", first, kit.kind,
                                kit.bpm or opts.preview_bpm)

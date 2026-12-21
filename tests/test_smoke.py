@@ -114,7 +114,7 @@ class BuildTest(unittest.TestCase):
             self.assertEqual(len(result.melodic["bass"]), 1)
             self.assertEqual(len(result.loops), 2)
 
-            opts = Options(title="Smoke Test", manufacturer="Test", previews=False)
+            opts = Options(title="Smoke Test", manufacturer="Test", previews=False, drums="full")
             kits, _, _ = plan(result, self.lib, opts)
             kinds = {k.kind for k in kits}
             self.assertEqual(kinds, {"preset", "group", "instrument"})  # default mode: full
@@ -122,6 +122,18 @@ class BuildTest(unittest.TestCase):
             self.assertTrue({"Drums", "One Shots", "Drum Loops"} <= groups, groups)
             presets_only, _, _ = plan(result, self.lib, Options(title="Smoke Test", mode="presets"))
             self.assertNotIn("group", {k.kind for k in presets_only})
+
+            # 21 drum one-shots = drum-light: presets leave the drums out, plus one drum kit
+            from mpce_kitmaker.build import drum_stock
+            self.assertTrue(drum_stock(result)[0])
+            light, _, _ = plan(result, self.lib, Options(title="Smoke Test", mode="presets"))
+            drum_kits = [k for k in light if k.drum_kit]
+            self.assertEqual(len(drum_kits), 1)
+            drum_roles = {"kick", "snare", "clap", "hat_closed", "hat_open", "cymbal", "808"}
+            for k in light:
+                if k.kind == "preset" and not k.drum_kit:
+                    cats = {h.category for p in k.pads.values() for h in p.hits if h is not None}
+                    self.assertFalse(cats & drum_roles, (k.name, cats))
 
             report = build(pack, result, self.lib, Path(td) / "out", opts, log=lambda *_: None)
             folder = report.folder

@@ -85,6 +85,7 @@ def _report_json(report):
             "kits": [{"folder": f, "name": n, "kind": k, "pads": p} for f, n, k, p in report.kits],
             "counts": report.counts, "oneshots": report.oneshots, "loops": report.loops_copied,
             "cover": report.cover_source, "repeated_categories": sorted(report.reused),
+            "drum_light": report.drum_light, "recommendations": report.recommendations,
             "validation": {"errors": report.errors, "warnings": report.warnings,
                            "notes": report.notes}}
 
@@ -102,7 +103,7 @@ def _options(args, title):
         version=args.version, description=getattr(args, "description", ""), genre=args.genre,
         max_kits=args.max_kits, max_voices=args.max_voices, max_instruments=args.max_instruments,
         instrument_sources=args.instruments, mode=args.mode, add=tuple(args.add or ()),
-        skip=tuple(args.skip or ()), chop=not args.no_chop, fx=args.fx == "on",
+        skip=tuple(args.skip or ()), chop=not args.no_chop, drums=args.drums, fx=args.fx == "on",
         oneshots=not args.no_oneshots, previews=not args.no_previews, trim=not args.no_trim,
         cover=getattr(args, "cover", ""), seed=args.seed,
     )
@@ -179,6 +180,8 @@ def _report(report, args):
     counts = ", ".join(f"{n} {k}" for k, n in report.counts.items())
     print(f"  {len(report.kits)} MPCe kits ({counts}); {report.oneshots} one-shots, "
           f"{report.loops_copied} loops; cover: {report.cover_source}")
+    for r in report.recommendations:
+        print(f"  RECOMMENDED: {r}")
     for w in report.warnings:
         print(f"  warning: {w}")
     for n in report.notes:
@@ -295,6 +298,10 @@ def _kit_opts(p):
                    help="full = presets + groups (default); presets = 16-pad MPCe kits blending "
                         "drums, one-shots and loops, plus tuned instruments; groups = one kit per "
                         "sound type holding every sound of it (all drums, all loops, ...)")
+    p.add_argument("--drums", choices=["auto", "full", "light"], default="auto",
+                   help="auto (default): packs with too few drum one-shots get melodic & "
+                        "percussion presets plus one Drums & Perc kit; full = drums on every "
+                        "preset; light = always the melodic & percussion layout")
     p.add_argument("--no-chop", action="store_true",
                    help="don't cut extra drum hits out of the pack's drum loops")
     p.add_argument("--add", action="append", choices=list(EXTRA_TYPES),

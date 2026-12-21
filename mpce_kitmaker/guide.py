@@ -72,6 +72,12 @@ RULES = [
              "loops, one per song/BPM+key, plus tuned instruments) AND groups (one kit per type "
              "holding every sound: all drums, one-shots, vocals, drum/melodic/vocal loops). "
              "--mode presets or --mode groups for just one half."},
+    {"if": "scan flags 'drum_light' (too few drum one-shots: under 24, or under 4 kicks, "
+           "snares/claps or hats)",
+     "then": "flag it to the user as a recommendation. Default --drums auto then builds presets "
+             "from melodic sounds and percussion only (row 1 perc + bass, rows 2-3 one-shots and "
+             "vocals, row 4 loops) plus ONE 'Drums & Perc' kit with every drum and percussion "
+             "sound. Use --drums full only if the user wants drums on every preset anyway."},
     {"if": "the user only wants some kit types",
      "then": "--skip preset|instrument|group (repeatable); --add drum|melodic|loop adds "
              "single-type 16-pad kits."},
@@ -153,6 +159,16 @@ def diagnose(result):
                       "they are; they were filed as Perc.",
             "suggest": "Check with `scan -v`. Use --strict-names to leave them out.",
             "files": [h.rel for h in guessed[:20]]})
+    from .build import drum_stock, LIGHT_MIN_DRUMS, LIGHT_MIN_EACH
+    light, _, why = drum_stock(result)
+    if light:
+        issues.append({
+            "id": "drum_light", "severity": "recommend",
+            "detail": f"Drum-light pack: {why}. Full drum presets need {LIGHT_MIN_DRUMS}+ drum "
+                      f"one-shots with {LIGHT_MIN_EACH}+ kicks, snares/claps and hats.",
+            "suggest": "Default --drums auto builds melodic & percussion presets plus one "
+                       "Drums & Perc kit. Tell the user; recommend pairing it with a drum pack. "
+                       "--drums full forces drums onto every preset."})
     no_bpm = [h for h in result.loops if not h.bpm]
     if no_bpm:
         issues.append({
