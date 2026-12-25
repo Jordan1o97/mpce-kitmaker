@@ -657,18 +657,20 @@ def plan_group_kits(scan_result, lib, rng, opts, pack, genre, per_kit=128):
     drum_hits = [h for c in CATEGORIES for h in scan_result.hits.get(c, [])]
     vocals = scan_result.melodic.get("vocal", [])
     oneshots = [h for r in MELODIC_ROW_ORDER if r != "vocal" for h in scan_result.melodic.get(r, [])]
-    drum_loops, mel_loops, vocal_loops = [], [], []
+    drum_loops, mel_loops, vocal_loops, fx_loops = [], [], [], []
     for h in sorted(scan_result.loops, key=lambda h: (h.bpm or 0, str(h.key), h.name.lower())):
         if h.category == "vocal":
             vocal_loops.append(h)
-        elif h.category in CATEGORIES and h.category != "fx" or h.category == "loop":
+        elif h.category == "fx":
+            fx_loops.append(h)
+        elif h.category in CATEGORIES or h.category == "loop":
             drum_loops.append(h)
         else:
             mel_loops.append(h)
     chops = [h for c in CATEGORIES for h in getattr(scan_result, "chops", {}).get(c, [])]
     groups = [("Drums", drum_hits, False), ("Drum Chops", chops, False), ("One Shots", oneshots, False), ("Vocals", vocals, False),
               ("Drum Loops", drum_loops, True), ("Melodic Loops", mel_loops, True),
-              ("Vocal Loops", vocal_loops, True)]
+              ("Vocal Loops", vocal_loops, True), ("FX Loops", fx_loops, True)]
     kits = []
     for label, hits, is_loop in groups:
         chunks = [hits[i:i + per_kit] for i in range(0, len(hits), per_kit)]
@@ -881,6 +883,15 @@ def _groove(pads, steps_per_bar=16, bars=2):
     return ev
 
 
+def _to_s16(mix, ceiling=29000):
+    """Mix to 16-bit, turned down (never clipped) when it peaks above about -1 dB."""
+    peak = max(max(mix), -min(mix)) if len(mix) else 0
+    if peak > ceiling:
+        g = ceiling / peak
+        return array("h", (int(v * g) for v in mix))
+    return array("h", mix)
+
+
 def _encode_mp3(dest_mp3, samples16):
     with tempfile.TemporaryDirectory() as td:
         wav_path = Path(td) / "p.wav"
@@ -927,7 +938,7 @@ def render_preset_preview(dest_mp3, pad_pcm, bpm, max_seconds=12.0, pattern=None
             end = min(total, start + len(src))
             for i in range(start, end):
                 mix[i] += (src[i - start] * gi) >> 10
-    out = array("h", (max(-32768, min(32767, v)) for v in mix))
+    out = _to_s16(mix)
     return _encode_mp3(dest_mp3, out)
 
 
@@ -969,7 +980,7 @@ def render_preview(dest_mp3, pad_pcm, kind, bpm):
         end = min(len(mix), start + len(src))
         for i in range(start, end):
             mix[i] += (src[i - start] * g) >> 10
-    out = array("h", (max(-32768, min(32767, v)) for v in mix))
+    out = _to_s16(mix)
     with tempfile.TemporaryDirectory() as td:
         wav_path = Path(td) / "p.wav"
         with wave.open(str(wav_path), "wb") as w:
@@ -1143,9 +1154,15 @@ def _copy_oneshots(scan_result, root, pack, log):
 def _copy_loops(scan_result, root, pack, log):
     if not scan_result.loops:
         return 0
-    root.mkdir(parents=True, exist_ok=True)
+    split = len(scan_result.loops) > 300  # Akai's tools warn above 300 files per folder
     names, count = set(), 0
     for h in scan_result.loops:
+        folder = root
+        if split:
+            kind = ("Vocal" if h.category == "vocal" else "FX" if h.category == "fx" else
+                    "Drum" if h.category in CATEGORIES or h.category == "loop" else "Melodic")
+            folder = root.with_name(f"{kind} {root.name}")
+        folder.mkdir(parents=True, exist_ok=True)
         name_text = h.name or h.path.stem
         bpm = f" {int(h.bpm)}" if h.bpm and str(int(h.bpm)) not in name_text else ""
         base = f"Loop-{pack}-{clean_name(name_text, 60)}{bpm}"
@@ -1155,7 +1172,7 @@ def _copy_loops(scan_result, root, pack, log):
         names.add(name.lower())
         try:
             pcm = audio.decode(h.path)
-            audio.write_loop_wav(root / f"{name}.wav", pcm, 16, tempo=h.bpm, key=_atem_key(h.key))
+            audio.write_loop_wav(folder / f"{name}.wav", pcm, 16, tempo=h.bpm, key=_atem_key(h.key))
             count += 1
         except audio.AudioError as e:
             log(f"  skipping loop {h.rel}: {e}")

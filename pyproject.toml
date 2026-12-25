@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mpce-kitmaker"
-version = "0.5.0"
+version = "0.5.1"
 description = "Turn drum sample packs into Akai MPC expansions of MPCe (pad X/Y position) kits"
 readme = "README.md"
 license = { text = "MIT" }

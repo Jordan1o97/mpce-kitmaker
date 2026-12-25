@@ -113,7 +113,7 @@ def detect_bpm(name):
 def detect_key(name):
     """('A#', 'Minor') style key from names like 'Pad Bbm', 'Keys_F#_min', 'Loop 90 Am'."""
     best = None
-    for m in KEY_RE.finditer(" " + name.replace(".", " ") + " "):
+    for m in KEY_RE.finditer(" " + re.sub(r"[^\x00-\x7f]+", " ", name.replace("♯", "#").replace("♭", "b")).replace(".", " ") + " "):
         note, acc, qual = m.group(1), m.group(2) or "", (m.group(3) or "").lower()
         if acc in ("sharp",):
             acc = "#"

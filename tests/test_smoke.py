@@ -44,6 +44,8 @@ class ClassifyTest(unittest.TestCase):
             self.assertEqual(classify_words(tokens(name)), cat, name)
 
     def test_melodic_and_keys(self):
+        # mis-encoded separators between note and mode (seen in a commercial pack)
+        self.assertEqual(detect_key("Drop Loop 16 Pt B - 150 BPM G#\u2564\u041fMin"), detect_key("Loop G# Min"))
         self.assertEqual(melodic_role(tokens("Rhodes Chord 3")), "keys")
         self.assertEqual(melodic_role(tokens("Ambient Pad Bbm")), "texture")
         self.assertEqual(melodic_role(tokens("Reese Bass C")), "bass")
